@@ -22,8 +22,11 @@ class VectorLiteServiceProvider extends PackageServiceProvider
         // Implementing the idea from here: https://www.splitbrain.org/blog/2023-08/15-using_sqlite_as_vector_store_in_php
         // TODO: If not SQLite, the columns can still be there - but not the methods, and the QueryBuilder. The Collection can provide the job as well.
         if (DB::connection()->getDriverName() === 'sqlite') {
-            DB::connection()->getPdo()->sqliteCreateFunction('COSIM_CACHE', [VectorLite::class, 'cosineSimilarityBinaryCache']);
-            DB::connection()->getPdo()->sqliteCreateFunction('COSIM', [VectorLite::class, 'cosineSimilarityBinary']);
+            $pdo = DB::connection()->getPdo();
+            $createFunction = method_exists($pdo, 'createFunction') ? 'createFunction' : 'sqliteCreateFunction';
+
+            $pdo->{$createFunction}('COSIM_CACHE', [VectorLite::class, 'cosineSimilarityBinaryCache']);
+            $pdo->{$createFunction}('COSIM', [VectorLite::class, 'cosineSimilarityBinary']);
         }
 
         /**
