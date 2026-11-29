@@ -2,6 +2,10 @@
 
 All notable changes to `vector-lite` will be documented in this file.
 
+## v0.5.1 - SQLite compatibility fix - 2026-11-29
+
+Registers `COSIM` and `COSIM_CACHE` via `Pdo\Sqlite::createFunction()` when available and falls back to `sqliteCreateFunction()` for legacy PDO connections.
+
 ## v0.5.0 - Configurable embedding providers (Ollama and other local models), Laravel 13.42 fixes - 2026-11-13
 
 ### Breaking changes
