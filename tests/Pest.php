@@ -1,7 +1,9 @@
 <?php
 
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use ThaKladd\VectorLite\Support\SqliteFunctions;
@@ -161,6 +163,29 @@ function expectConsistentClusters(int $limit, string $table = 'vectors', ?string
 /**
  * The table of cluster versions, as the migrations make it.
  */
+/**
+ * The warnings vector-lite logs from here on, through the real logger, which
+ * writes to the null channel. Not a Log::spy(): Testbench logs every PHP
+ * deprecation through Log too, and the spy's channel() returns null - on an
+ * older Laravel under a newer PHP, a deprecation while it was in place broke
+ * the test at random (it depended on which classes were loaded already).
+ *
+ * @return ArrayObject<int, string>
+ */
+function vectorLiteWarnings(): ArrayObject
+{
+    config()->set('logging.default', 'null');
+    /** @var ArrayObject<int, string> $warnings */
+    $warnings = new ArrayObject;
+    Event::listen(MessageLogged::class, function (MessageLogged $log) use ($warnings) {
+        if ($log->level === 'warning' && str_starts_with($log->message, 'vector-lite:')) {
+            $warnings[] = $log->message;
+        }
+    });
+
+    return $warnings;
+}
+
 function createClusterVersionsTable(?string $connection = null): void
 {
     $schema = Schema::connection($connection);

@@ -6,7 +6,6 @@ use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
-use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use ThaKladd\VectorLite\Models\VectorModel;
@@ -944,7 +943,7 @@ it('keeps foreign keys on, and a cluster that another column still points at, wh
     }
     $pinned = DB::table('notes')->where('id', 1)->value('note_cluster_id');
     DB::table('notes')->where('id', 1)->update(['pinned_cluster_id' => $pinned]);
-    Log::spy();
+    $warnings = vectorLiteWarnings();
 
     VectorLite::clustering(new Note)->rebuildClusters(null, 10);
 
@@ -957,7 +956,7 @@ it('keeps foreign keys on, and a cluster that another column still points at, wh
     expect($kept->vector)->toBeNull();
     expect($kept->note_count)->toBe(0);
     expect(DB::table('notes')->where('note_cluster_id', $pinned)->count())->toBe(0);
-    Log::shouldHaveReceived('warning')->once();
+    expect($warnings)->toHaveCount(1);
 
     DB::table('notes')->update(['pinned_cluster_id' => null]);
     DB::table('note_clusters')->where('id', $pinned)->delete();
@@ -1144,7 +1143,7 @@ it('keeps the foreign key checks on when the cluster table has a trigger', funct
     foreach (range(1, 30) as $ignored) {
         Note::create(['vector' => $this->createVectorArray(36)]);
     }
-    Log::spy();
+    vectorLiteWarnings();
 
     VectorLite::clustering(new Note)->rebuildClusters(null, 10);
 
@@ -1157,7 +1156,7 @@ it('stops a rebuild on a deadlock instead of retiring the clusters it could not 
     foreach (range(1, 30) as $ignored) {
         Note::create(['vector' => $this->createVectorArray(36)]);
     }
-    Log::spy();
+    $warnings = vectorLiteWarnings();
 
     // Every delete of clusters runs into a lock of another process.
     DB::connection()->beforeExecuting(function (string $sql, array $bindings) {
@@ -1167,7 +1166,7 @@ it('stops a rebuild on a deadlock instead of retiring the clusters it could not 
     });
 
     expect(fn () => VectorLite::clustering(new Note)->rebuildClusters(null, 10))->toThrow(QueryException::class, 'Deadlock');
-    Log::shouldNotHaveReceived('warning');
+    expect($warnings)->toHaveCount(0);
     expect(DB::table('note_clusters')->whereNull('vector')->count())->toBe(0);
 });
 
