@@ -108,6 +108,18 @@ return [
     | - 'new': Creates a new embedding with the specified dimensions. This requires an OpenAI API key. TODO: WORK OUT WHEN LONG VECTOR IS PRESENT BUT NO SHORT
     | - 'chunked_aggregation': Aggregating mean chunks of the vector into a new one.
     | - 'pca': Principal Component Analysis, RPM, but PCA when total vectors are more than 10,000. TODO: NOT YET IMPLEMENTED. NEED PYTHON.
+    |
+    | What it costs: a reduced vector only approximates the real one, so the
+    | clusters picked for a search are sometimes not the ones the best matches
+    | are in. Measured on 100,000 vectors of 768 dimensions, a default cluster
+    | search found 83% of the true 10 best matches with clusters made from 64
+    | dimensions, and 96% with clusters made from the vectors themselves
+    | (use_clustering_dimensions = false) - at the same search speed. With the
+    | FFI library (below) the full vectors are cheap to cluster by; in plain
+    | PHP, building clusters from them takes several times longer.
+    |
+    | After changing any of these on a table that has clusters, rebuild them:
+    | php artisan vector-lite:recluster "App\Models\YourModel"
     */
     'default_dimensions' => (int) env('VECTOR_LITE_DEFAULT_DIMENSIONS', 1536), // Default dimensions for vectors
     'use_clustering_dimensions' => true, // Use clustering dimensions for clustering
@@ -116,63 +128,105 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Cluster Size
+    | Clusters
     |--------------------------------------------------------------------------
     |
-    | Cluster size for optimal speed is determined by the number of vectors
-    | in your db. Ideal size for either number of vectors or clusters
-    | is between 100 and 1000 and decides the speed.
+    | A model with a cluster table (php artisan vector-lite:cluster) has its
+    | rows grouped into clusters of similar vectors. A search that calls
+    | ->filterByClosestClusters() then only compares the rows of the clusters
+    | closest to what is searched for, instead of every row in the table.
     |
-    | Example: 1000 clusters of size 1000 will cover 1 mill vectors. Finding similar
-    | cluster(ca 0.05s) and then vector(ca 0.05s) will total ca. 0.1 sec.
-    | Looking up 1 mill vectors directly would take around a minute.
+    | - clusters_size: the most rows a cluster may hold. One that grows past
+    |   it is cut in two. Smaller clusters mean more of them: each search
+    |   compares fewer rows, but looks through more clusters first. Between
+    |   100 and 1000 works well; a table of 1 million rows gets about 3000
+    |   clusters at the default of 500.
+    | - clusters_to_search: how many clusters filterByClosestClusters()
+    |   searches when it is not given a number. null picks the square root of
+    |   the number of clusters (17 out of 285) - about 6% of the rows of a
+    |   100,000 row table. A match in a cluster further away than that is
+    |   missed, so more clusters find more of the true best matches, and take
+    |   longer. Measure with your own data.
     |
-    | Takeaways: VectorLite is ok up to a few million vectors, but not for billions.
-    | You could reduce the amount of cluster to look up by filtering
-    | on other columns, giving room for even more vectors.
+    | Clusters built row by row (as rows are inserted) are not as good as
+    | clusters built from all rows at once. After loading many rows, and now
+    | and then on a table that changes a lot, run:
+    |
+    |     php artisan vector-lite:recluster "App\Models\YourModel"
+    |
+    | `php artisan vector-lite:status` shows the clusters of your models.
     */
-    'clusters_size' => 500, // Default to manage around 250000 vectors
+    'clusters_size' => 500,
+    'clusters_to_search' => env('VECTOR_LITE_CLUSTERS_TO_SEARCH'), // null: the square root of the number of clusters
 
     /*
      * --------------------------------------------------------------------------
      * Cosine Similarity Function Cache
      * --------------------------------------------------------------------------
      *
-     * The default cosine similarity function is used to calculate the similarity.
-     * The cached cosine similarity function uses more memory but is faster.
-     * Cache is turned on by default, even if it uses more memory. For more
-     * granular control, you can turn this off or write your own function.
+     * Only matters when similarity is computed in PHP - with the FFI library
+     * (below) a similarity is computed as fast as it could be looked up, and
+     * none of this is used.
      *
-     * If you add a cache driver, then the cache becomes more global
-     * and persists between sessions.
+     * The cached cosine similarity function (COSIM_CACHE) remembers, for the
+     * length of the request or job, the similarities it computed and the
+     * vectors it had to unpack more than once, so comparing the same vectors
+     * again is cheaper. Both are bounded:
+     *
+     * - cache_memory_limit: megabytes of unpacked vectors to hold. An unpacked
+     *   vector takes about 4 times its stored size (a 1536-dimension vector:
+     *   32 KB), so the default of 32 holds about 1000 of those. A vector is
+     *   kept from the second time it is compared; when they stop fitting and
+     *   were hardly used again, keeping them is given up for the rest of the
+     *   process - it would cost more than it saves. Worth raising for a
+     *   long-running process that searches the same few thousand rows over
+     *   and over. 0 turns it off.
+     * - cache_max_similarities: how many computed similarities to hold, at
+     *   about 100 bytes each. When full, it is emptied and starts over.
+     *   0 turns it off.
+     *
+     * If you add a cache driver (a store from config/cache.php), the computed
+     * similarities are also written there once, when the request or job ends,
+     * and read back by the next one. Call VectorLite::persistCache() between
+     * the jobs of a long-running worker.
      */
     'use_cached_cosim' => true, // Cached cosim function on by default
-    'cache_driver' => env('CACHE_DRIVER', false),
+    'cache_memory_limit' => (int) env('VECTOR_LITE_CACHE_MEMORY_LIMIT', 32), // MB of unpacked vectors
+    'cache_max_similarities' => (int) env('VECTOR_LITE_CACHE_MAX_SIMILARITIES', 200000),
+    'cache_driver' => env('VECTOR_LITE_CACHE_DRIVER', false), // e.g. 'redis' - false: this process only
     'cache_time' => 60 * 60 * 24, // Cache time in seconds
 
     /*
     |--------------------------------------------------------------------------
-    | FFI dot product
+    | FFI (native similarity and clustering)
     |--------------------------------------------------------------------------
     |
-    | Cosine similarity (COSIM/COSIM_CACHE) is normally computed by unpacking
-    | vectors into PHP arrays and summing products in a PHP loop. Turning
-    | this on computes the dot product in C via PHP's FFI extension instead
-    | - the packed vector bytes are passed straight through, with no
-    | unpacking. A prebuilt library (compiled from resources/c/dot_product.c)
-    | ships for Linux (x86_64/aarch64) and Windows (x86_64) under
-    | resources/c/lib/ and is picked automatically for the running
-    | OS/architecture - nothing needs to be compiled on those platforms.
+    | Cosine similarity (COSIM/COSIM_CACHE) is computed in C through PHP's
+    | FFI extension when that is possible - several times faster than the PHP
+    | loop it replaces, with no unpacking of vectors - and so is the work of
+    | building clusters. When it is not possible, everything runs in PHP,
+    | with the same results. `php artisan vector-lite:status` tells which of
+    | the two you have, and why.
     |
-    | Requires the "ffi" extension (and ffi.enable=true in php.ini, since it
-    | defaults to preload-only). Silently falls back to the PHP
-    | implementation if disabled, the extension is missing, the ini
-    | directive blocks it, or no library is available (e.g. on macOS, which
-    | has no shipped binary yet - compile resources/c/dot_product.c
-    | yourself and set "library_path" below to use it there).
+    | It is possible when:
+    | - the "ffi" PHP extension is loaded;
+    | - php.ini allows it. "ffi.enable" defaults to "preload", which means:
+    |   yes on the command line (artisan, queue workers), but in web requests
+    |   (PHP-FPM) only for a library loaded by an opcache.preload script. So
+    |   for web requests either set ffi.enable=true, or preload the library:
+    |
+    |       // preload.php, set as opcache.preload in php.ini
+    |       require __DIR__.'/vendor/autoload.php';
+    |       \ThaKladd\VectorLite\Support\VectorLiteFfi::preload();
+    |
+    | - there is a library for the platform. Prebuilt ones (compiled from
+    |   resources/c/dot_product.c) ship for Linux (x86_64/aarch64) and
+    |   Windows (x86_64) under resources/c/lib/ and are picked automatically.
+    |   Anywhere else (e.g. macOS), compile that file - the command is at the
+    |   top of it - and set "library_path" below.
     */
     'ffi' => [
-        'enabled' => env('VECTOR_LITE_FFI_ENABLED', false),
+        'enabled' => env('VECTOR_LITE_FFI_ENABLED', true),
         'library_path' => env('VECTOR_LITE_FFI_LIBRARY_PATH'),
     ],
 

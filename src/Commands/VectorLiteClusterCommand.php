@@ -67,19 +67,23 @@ return new class extends Migration {
         });
 
         Schema::table('{{modelTable}}', function (Blueprint $table) {
-            $table->foreignId('{{foreignColumn}}_id')->nullable()->constrained();
+            // The index is what lets a search read only the rows of the
+            // clusters it picked - SQLite does not index a foreign key itself.
+            $table->foreignId('{{foreignColumn}}_id')->nullable()->index()->constrained();
             $table->float('{{foreignColumn}}_match')->nullable()->after('{{foreignColumn}}_id');
         });
     }
 
     public function down()
     {
-        Schema::dropIfExists('{{newTable}}');
+        // The foreign key first: a table something still refers to can't be dropped.
         Schema::table('{{modelTable}}', function (Blueprint $table) {
             $table->dropForeign(['{{foreignColumn}}_id']);
+            $table->dropIndex(['{{foreignColumn}}_id']);
             $table->dropColumn('{{foreignColumn}}_id');
             $table->dropColumn('{{foreignColumn}}_match');
         });
+        Schema::dropIfExists('{{newTable}}');
     }
 };
 STUB;

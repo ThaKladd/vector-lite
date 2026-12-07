@@ -348,3 +348,17 @@ it('runs a similarity search via a custom `using` closure passed to the construc
 
     expect($tool('hello')->all())->toBe(['echo: hello']);
 });
+
+it('takes only a plain name as the alias of selectVectorDistance()', function () {
+    $document = new Document(['title' => 'alias']);
+    $document->embedding = [1, 0, 0, 0];
+    $document->save();
+
+    $row = Document::query()->select('*')->selectVectorDistance('embedding', [1, 0, 0, 0], as: 'distance_2')->first();
+    expect(round($row->distance_2, 4))->toBe(0.0);
+
+    foreach (['distance from documents; --', 'vector-score', '1distance', ''] as $alias) {
+        expect(fn () => Document::query()->selectVectorDistance('embedding', [1, 0, 0, 0], as: $alias))
+            ->toThrow(InvalidArgumentException::class);
+    }
+});

@@ -61,4 +61,66 @@ it('regenerates a cached projection matrix whose shape does not match its dimens
     expect($matrix[0])->toHaveCount(17);
 
     unlink($path);
+    @unlink(storage_path('app/random_project_17_3.bin'));
+    @unlink(storage_path('app/random_project_17_3.json.lock'));
+});
+
+it('keeps a packed copy of the projection matrix next to the JSON file', function () {
+    $json = storage_path('app/random_project_21_4.json');
+    $packed = storage_path('app/random_project_21_4.bin');
+    @unlink($json);
+    @unlink($packed);
+
+    $vector = $this->createVectorArray(21);
+    $reduced = ReduceBy::RPM->reduceVector($vector, 4);
+
+    expect(is_file($json))->toBeTrue();
+    expect(is_file($packed))->toBeTrue();
+    expect(filesize($packed))->toBeGreaterThan(4 * 21 * 4);
+
+    // The JSON file is the matrix: every output is one of its rows times the vector.
+    $matrix = json_decode(file_get_contents($json), true);
+    foreach ($matrix as $row => $weights) {
+        $expected = 0.0;
+        foreach ($weights as $column => $weight) {
+            $expected += $weight * $vector[$column];
+        }
+        expect($reduced[$row])->toEqualWithDelta($expected, 0.0001);
+    }
+
+    // A packed vector goes through the same matrix.
+    $fromBinary = ReduceBy::RPM->reduceBinaryVector(pack('f*', ...$vector), 4);
+    foreach ($reduced as $row => $value) {
+        expect($fromBinary[$row])->toEqualWithDelta($value, 0.0001);
+    }
+
+    unlink($json);
+    unlink($packed);
+    @unlink($json.'.lock');
+});
+
+it('ignores a packed copy that does not belong to the JSON file, and writes a new one', function () {
+    $json = storage_path('app/random_project_22_3.json');
+    $packed = storage_path('app/random_project_22_3.bin');
+
+    // A matrix that simply picks the first three values of a vector.
+    $matrix = [];
+    foreach (range(0, 2) as $row) {
+        $matrix[] = array_map(fn (int $column) => $column === $row ? 1 : 0, range(0, 21));
+    }
+    file_put_contents($json, json_encode($matrix));
+    file_put_contents($packed, 'left over from another matrix');
+
+    $vector = $this->createVectorArray(22);
+    $reduced = ReduceBy::RPM->reduceVector($vector, 3);
+
+    expect($reduced[0])->toEqualWithDelta($vector[0], 0.0001);
+    expect($reduced[1])->toEqualWithDelta($vector[1], 0.0001);
+    expect($reduced[2])->toEqualWithDelta($vector[2], 0.0001);
+    expect(json_decode(file_get_contents($json), true))->toBe($matrix);
+    expect(file_get_contents($packed))->not->toBe('left over from another matrix');
+
+    unlink($json);
+    unlink($packed);
+    @unlink($json.'.lock');
 });

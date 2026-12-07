@@ -7,8 +7,8 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use ThaKladd\VectorLite\Collections\VectorModelCollection;
 use ThaKladd\VectorLite\Exceptions\EmbeddingException;
 use ThaKladd\VectorLite\Models\VectorModel;
 use ThaKladd\VectorLite\QueryBuilders\VectorLiteQueryBuilder;
@@ -45,11 +45,9 @@ trait HasVector
 
         static::created(function ($model) {
             /** @var VectorModel $model */
-            // Only attempt clustering if a clusters table exists
-            $clusterTable = $model->getClusterTableName();
-            if (Schema::hasTable($clusterTable) && $model->{self::vectorColumn()}) {
-                // Delegate the clustering logic to a dedicated service
-                (new VectorLite($model))->processCreated($model);
+            // A new row with a vector joins a cluster - if the model has clusters.
+            if (! empty($model->getAttributes()[$model::vectorColumn()])) {
+                VectorLite::handle($model, 'processCreated');
             }
         });
 
@@ -75,21 +73,37 @@ trait HasVector
 
         static::saved(function ($model) {
             /** @var VectorModel $model */
-            // If saved, and the vector column was dirty, re-calculate the cluster
-            $clusterTable = $model->getClusterTableName();
-            if (Schema::hasTable($clusterTable) && $model->isDirty(self::vectorColumn()) && $model->{self::vectorColumn()}) {
-                // Delegate the clustering logic to a dedicated service
-                (new VectorLite($model))->processUpdated($model);
+            // The save that created the row: "created" has placed it already.
+            if ($model->wasRecentlyCreated && $model->getRawOriginal($model->getKeyName()) === null) {
+                return;
             }
+
+            // The vector changed (or was removed): the row may belong elsewhere now.
+            if ($model->isDirty($model::vectorColumn())) {
+                VectorLite::handle($model, 'processUpdated');
+            }
+        });
+
+        static::deleting(function ($model) {
+            /** @var VectorModel $model */
+            // A soft-deleted row stays where it is.
+            if (method_exists($model, 'isForceDeleting') && ! $model->isForceDeleting()) {
+                return;
+            }
+
+            // Which cluster loses a member is asked while the row is still there.
+            VectorLite::handle($model, 'processDeleting');
         });
 
         static::deleted(function ($model) {
             /** @var VectorModel $model */
-            // If deleted, remove from the cluster
-            $clusterTable = $model->getClusterTableName();
-            if (Schema::hasTable($clusterTable) && $model->{self::vectorColumn()}) {
-                // Delegate the clustering logic to a dedicated service
-                (new VectorLite($model))->processDelete($model);
+            // A soft-deleted row is still there, and still in its cluster.
+            if (method_exists($model, 'isForceDeleting') && ! $model->isForceDeleting()) {
+                return;
+            }
+
+            if (($model->getAttributes()[$model->getClusterForeignKey()] ?? null) !== null) {
+                VectorLite::handle($model, 'processDelete');
             }
         });
     }
@@ -111,9 +125,8 @@ trait HasVector
 
     public function newEloquentBuilder($query): VectorLiteQueryBuilder|Builder
     {
-        $config = VectorLiteConfig::getInstance();
-
-        if ($config->isSqlLite) {
+        // The model's own connection decides, not the default one.
+        if ($this->getConnection()->getDriverName() === 'sqlite') {
             return new VectorLiteQueryBuilder($query);
         }
 
@@ -126,7 +139,7 @@ trait HasVector
      */
     public function vectorQuery(): VectorLiteQueryBuilder
     {
-        if (! VectorLiteConfig::getInstance()->isSqlLite) {
+        if ($this->getConnection()->getDriverName() !== 'sqlite') {
             throw new \RuntimeException('Vector queries only supported on SQLite');
         }
 
@@ -154,10 +167,15 @@ trait HasVector
     }
 
     /**
-     * Get the table name for the clustering of the vector on the model
+     * Get the table name for the clustering of the vector on the model.
+     * For a cluster model that is its own table.
      */
     public function getClusterTableName(): string
     {
+        if ($this->isCluster()) {
+            return $this->getTable();
+        }
+
         return Str::singular($this->getTable()).'_clusters';
     }
 
@@ -209,7 +227,8 @@ trait HasVector
     public function getModelClass(): string
     {
         if ($this->isCluster()) {
-            return str_replace('Cluster', '', static::class);
+            // Only the suffix: App\Clusters\PostCluster is the cluster of App\Clusters\Post.
+            return substr(static::class, 0, -strlen('Cluster'));
         }
 
         return static::class;
@@ -264,46 +283,28 @@ trait HasVector
     {
         $vectorColumn = self::vectorColumn();
         // Pack array of floats into binary format
-        // If not an array, assume it's already binary or handle error
-        [$normalizedVector, $norm] = VectorLite::normalize($vector);
-        $binaryVector = VectorLite::normalToBinary($normalizedVector);
-        $binaryVectorHash = VectorLite::hashVectorBlob($binaryVector);
+        [$binaryVector, $norm] = VectorLite::normalizeToBinary($vector);
 
-        VectorLite::$cache[$binaryVectorHash] = $normalizedVector;
         $this->attributes[$vectorColumn] = $binaryVector;
         $this->attributes[$vectorColumn.'_norm'] = $norm;
-        $this->attributes[$vectorColumn.'_hash'] = $binaryVectorHash;
+        $this->attributes[$vectorColumn.'_hash'] = VectorLite::hashVectorBlob($binaryVector);
 
-        if (config('vector-lite.use_clustering_dimensions', false)) {
-            // Reduce the vector if it is bigger than the smaller dimension size
-            $reduceByMethod = config('vector-lite.reduction_method');
-            $reduceDimensions = config('vector-lite.clustering_dimensions');
-            $reducedBinaryVector = $reducedNorm = $reducedVector = null;
-            if ($reduceDimensions < count($vector)) {
-                $vectorColumnSmall = $vectorColumn.'_small';
-                $reducedVector = $reduceByMethod->reduceVector($vector, $reduceDimensions);
-                [$normalizedReducedVector, $reducedNorm] = VectorLite::normalize($reducedVector);
-                $reducedBinaryVector = VectorLite::normalToBinary($normalizedReducedVector);
-                $reducedBinaryVectorHash = VectorLite::hashVectorBlob($reducedBinaryVector);
-
-                VectorLite::$cache[$reducedBinaryVectorHash] = $normalizedReducedVector;
-                $this->attributes[$vectorColumnSmall] = $reducedBinaryVector;
-                $this->attributes[$vectorColumnSmall.'_norm'] = $reducedNorm;
-                $this->attributes[$vectorColumnSmall.'_hash'] = $reducedBinaryVectorHash;
-            }
+        // The smaller vector the row is clustered by, if those are in use.
+        foreach (VectorLite::reducedColumns($vectorColumn, $binaryVector, $norm, $this->attributes) as $column => $value) {
+            $this->attributes[$column] = $value;
         }
     }
 
     // Relationship to the cluster
     public function cluster(): BelongsTo
     {
-        return $this->belongsTo($this->getClusterClass());
+        return $this->belongsTo($this->getClusterClass(), $this->getClusterForeignKey());
     }
 
     // Relationship to the models
     public function models(): HasMany
     {
-        return $this->HasMany($this->getModelClass());
+        return $this->hasMany($this->getModelClass(), $this->getClusterForeignKey());
     }
 
     /**
@@ -311,23 +312,11 @@ trait HasVector
      */
     public function getBestVectorMatches(?int $limit = null): Collection
     {
-        $config = VectorLiteConfig::getInstance();
-        if ($config->isSqlLite) {
-            return static::query()->withoutModels($this)->bestByVector($this, $limit)->get();
+        if (VectorLite::usesSqlite($this)) {
+            return $this->newInstance()->newQuery()->bestByVector($this, $limit)->get();
         }
 
-        $clusterKeys = collect([]);
-        $clusterForeignKey = $this->getClusterForeignKey();
-        if ($config->useClusteringDimensions) {
-            $amountOfClusters = ceil($limit / $config->maxClusterSize) + 2;
-            $clusterKeys = $this->getBestClusters((int) $amountOfClusters)->pluck('id');
-        }
-
-        return static::query()
-            ->where($this->getKeyName(), '!=', $this->getKey())
-            ->when(! $clusterKeys->isEmpty(), fn ($query) => $query->whereIn($clusterForeignKey, $clusterKeys))
-            ->get()
-            ->searchBestByVector($this, $limit);
+        return $this->scanForBestVectorMatches($limit, false);
     }
 
     /**
@@ -335,25 +324,98 @@ trait HasVector
      */
     public function findBestVectorMatch(bool $includeCurrent = false): ?VectorModel
     {
-        $config = VectorLiteConfig::getInstance();
-        if ($config->isSqlLite) {
-            $query = static::query();
-            if (! $includeCurrent) {
-                $query->withoutModels($this);
-            }
-            $query->bestByVector($this, 1)->first();
-        }
-        $clusterForeignKey = $this->getClusterForeignKey();
-        $query = static::where($clusterForeignKey, $this->$clusterForeignKey);
-        $collection = $query->get();
-        if (! $includeCurrent) {
-            $collection = $collection->except($this->getKey());
-        }
+        if (VectorLite::usesSqlite($this)) {
+            /** @var VectorModel|null $vectorModel */
+            $vectorModel = $this->newInstance()->newQuery()->bestByVector($this, 1, ! $includeCurrent)->first();
 
-        $vectorModel = $collection->searchBestByVector($this, 1)->first();
+            return $vectorModel;
+        }
 
         /** @var VectorModel|null $vectorModel */
+        $vectorModel = $this->scanForBestVectorMatches(1, $includeCurrent)->first();
+
         return $vectorModel;
+    }
+
+    /**
+     * The best matches on a database that can't compute similarity itself:
+     * reads only the key and the vector of each candidate row, keeps the
+     * best, and loads those as models. When the model has clusters, only the
+     * rows of the clusters closest to this model are candidates.
+     */
+    private function scanForBestVectorMatches(?int $limit, bool $includeCurrent): VectorModelCollection
+    {
+        $vectorColumn = static::vectorColumn();
+        $similarityAlias = static::similarityAlias();
+        $keyName = $this->getKeyName();
+        $binaryVector = $this->getAttributes()[$vectorColumn] ?? null;
+
+        if (! is_string($binaryVector) || $binaryVector === '') {
+            return new VectorModelCollection;
+        }
+
+        $query = $this->newInstance()->newQuery()->whereNotNull($this->qualifyColumn($vectorColumn));
+        if (! $includeCurrent && $this->getKey() !== null) {
+            $query->whereKeyNot($this->getKey());
+        }
+
+        // Every row is needed to sort all of them; the best few are found in the closest clusters.
+        $clustering = $limit === null ? null : VectorLite::clustering($this);
+        if ($clustering !== null) {
+            $clusterIds = $clustering->closestClusterIds(
+                (string) VectorLite::clusteringBinaryOf($this),
+                null,
+                (int) ceil($limit / VectorLiteConfig::getInstance()->maxClusterSize) + 2
+            );
+
+            if ($clusterIds !== []) {
+                // Its own cluster is where its neighbours were when it was placed.
+                $ownCluster = $this->getAttributes()[$this->getClusterForeignKey()] ?? null;
+                // Compared as strings: a key "0042" is not the key 42.
+                if ($ownCluster !== null && ! in_array((string) $ownCluster, array_map('strval', $clusterIds), true)) {
+                    $clusterIds[] = $ownCluster;
+                }
+
+                $foreignKey = $this->qualifyColumn($this->getClusterForeignKey());
+                // Rows that are in no cluster (yet) are always candidates.
+                $query->where(fn ($query) => $query->whereIn($foreignKey, $clusterIds)->orWhereNull($foreignKey));
+            }
+        }
+
+        $similarities = [];
+        $query->toBase()
+            ->select([$this->qualifyColumn($keyName), $this->qualifyColumn($vectorColumn)])
+            ->chunkById(1000, function ($rows) use (&$similarities, $binaryVector, $keyName, $vectorColumn, $limit) {
+                foreach ($rows as $row) {
+                    $similarities[$row->{$keyName}] = VectorLite::cosineSimilarityBinary($row->{$vectorColumn}, $binaryVector);
+                }
+
+                if ($limit !== null && count($similarities) > $limit + 4000) {
+                    arsort($similarities);
+                    $similarities = array_slice($similarities, 0, $limit, true);
+                }
+            }, $this->qualifyColumn($keyName), $keyName);
+
+        arsort($similarities);
+        if ($limit !== null) {
+            $similarities = array_slice($similarities, 0, $limit, true);
+        }
+
+        if ($similarities === []) {
+            return new VectorModelCollection;
+        }
+
+        $models = $this->newInstance()->newQuery()->whereKey(array_keys($similarities))->get()->keyBy($keyName);
+
+        $matches = [];
+        foreach ($similarities as $key => $similarity) {
+            if (isset($models[$key])) {
+                $models[$key]->setAttribute($similarityAlias, $similarity);
+                $matches[] = $models[$key];
+            }
+        }
+
+        return new VectorModelCollection($matches);
     }
 
     /**
@@ -361,16 +423,20 @@ trait HasVector
      */
     public function getBestClusters(int $amount = 1): Collection
     {
-        /** @var class-string<VectorModel> $clusterClass */
-        $clusterClass = $this->getClusterClass();
-        $small = VectorLite::smallVectorColumn($this);
-        $attribute = self::vectorColumn().$small;
-
-        if (VectorLiteConfig::getInstance()->isSqlLite) {
-            return $clusterClass::searchBestByVector($this->$attribute, $amount);
+        $clusteringVector = VectorLite::clusteringBinaryOf($this);
+        if ($clusteringVector === null) {
+            return new VectorModelCollection;
         }
 
-        return $clusterClass::all()->searchBestByVector($this, $amount);
+        // The clusters live next to the model: same connection.
+        $clusterModel = $this->getClusterModel();
+        $clusterModel->setConnection($this->getConnectionName());
+
+        if (VectorLite::usesSqlite($this)) {
+            return $clusterModel->newQuery()->bestByVector($clusteringVector, $amount)->get();
+        }
+
+        return $clusterModel->newQuery()->get()->searchBestByVector($clusteringVector, $amount);
     }
 
     /**

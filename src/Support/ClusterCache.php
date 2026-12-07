@@ -6,6 +6,12 @@ use Illuminate\Database\Eloquent\Model;
 use ThaKladd\VectorLite\Collections\VectorModelCollection;
 use ThaKladd\VectorLite\Models\VectorModel;
 
+/**
+ * @deprecated vector-lite no longer uses this: the clusters of a table are
+ *             read through ClusterIndex on every database, and their member
+ *             counts are updated in the database right away. Kept for code
+ *             that uses it directly.
+ */
 class ClusterCache
 {
     public static array $instances = [];
@@ -69,7 +75,7 @@ class ClusterCache
 
     private function getOrLoadCluster(int $id): VectorModel
     {
-        if ($this->objects !== null) {
+        if (! isset($this->objects[$id])) {
             $model = $this->modelClass::find($id);
             if (! $model) {
                 throw new \RuntimeException("Cluster $id not found");

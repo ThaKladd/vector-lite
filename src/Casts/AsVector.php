@@ -4,7 +4,6 @@ namespace ThaKladd\VectorLite\Casts;
 
 use Illuminate\Contracts\Database\Eloquent\CastsAttributes;
 use Illuminate\Database\Eloquent\Model;
-use ThaKladd\VectorLite\Enums\ReduceBy;
 use ThaKladd\VectorLite\Models\VectorModel;
 use ThaKladd\VectorLite\VectorLite;
 
@@ -41,60 +40,36 @@ class AsVector implements CastsAttributes
 
     public function set(Model $model, string $key, mixed $value, array $attributes): ?array
     {
+        $clustered = $model instanceof VectorModel && $key === $model::vectorColumn();
+
         if ($value === null) {
-            return [$key => null, $key.'_norm' => null, $key.'_hash' => null];
+            $columns = [$key => null, $key.'_norm' => null, $key.'_hash' => null];
+
+            // The reduced vector goes with the vector it was made from.
+            if ($clustered && isset($attributes[$key.'_small'])) {
+                $columns += [$key.'_small' => null, $key.'_small_norm' => null, $key.'_small_hash' => null];
+            }
+
+            return $columns;
         }
 
-        [$normalizedVector, $norm] = VectorLite::normalize($value);
-        $binaryVector = VectorLite::normalToBinary($normalizedVector);
-        $binaryVectorHash = VectorLite::hashVectorBlob($binaryVector);
-
-        VectorLite::$cache[$binaryVectorHash] = $normalizedVector;
+        [$binaryVector, $norm] = VectorLite::normalizeToBinary($value);
 
         $columns = [
             $key => $binaryVector,
             $key.'_norm' => $norm,
-            $key.'_hash' => $binaryVectorHash,
+            $key.'_hash' => VectorLite::hashVectorBlob($binaryVector),
         ];
 
-        return array_merge($columns, $this->reducedClusteringColumns($model, $key, $value));
-    }
-
-    /**
-     * Mirrors the "_small" reduction HasVector::setVectorAttribute() performs,
-     * but only when this cast is applied to a VectorModel's own configured
-     * vector column - an arbitrary secondary vector column on the same model
-     * (or a cast on a plain, non-VectorModel Eloquent model) has no clustering
-     * concept to reduce for.
-     */
-    private function reducedClusteringColumns(Model $model, string $key, array $vector): array
-    {
-        if (
-            ! $model instanceof VectorModel
-            || $key !== $model::vectorColumn()
-            || ! config('vector-lite.use_clustering_dimensions', false)
-        ) {
-            return [];
+        // Mirrors the "_small" reduction HasVector::setVectorAttribute() performs,
+        // but only when this cast is applied to a VectorModel's own configured
+        // vector column - an arbitrary secondary vector column on the same model
+        // (or a cast on a plain, non-VectorModel Eloquent model) has no clustering
+        // concept to reduce for.
+        if ($clustered) {
+            $columns += VectorLite::reducedColumns($key, $binaryVector, $norm, $attributes);
         }
 
-        $reduceDimensions = config('vector-lite.clustering_dimensions');
-        if ($reduceDimensions >= count($vector)) {
-            return [];
-        }
-
-        /** @var ReduceBy $reduceByMethod */
-        $reduceByMethod = config('vector-lite.reduction_method');
-        $reducedVector = $reduceByMethod->reduceVector($vector, $reduceDimensions);
-        [$normalizedReducedVector, $reducedNorm] = VectorLite::normalize($reducedVector);
-        $reducedBinaryVector = VectorLite::normalToBinary($normalizedReducedVector);
-        $reducedBinaryVectorHash = VectorLite::hashVectorBlob($reducedBinaryVector);
-
-        VectorLite::$cache[$reducedBinaryVectorHash] = $normalizedReducedVector;
-
-        return [
-            $key.'_small' => $reducedBinaryVector,
-            $key.'_small_norm' => $reducedNorm,
-            $key.'_small_hash' => $reducedBinaryVectorHash,
-        ];
+        return $columns;
     }
 }

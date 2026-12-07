@@ -3,31 +3,6 @@
 use ThaKladd\VectorLite\Support\VectorLiteFfi;
 use ThaKladd\VectorLite\VectorLite;
 
-/**
- * Enables the shipped FFI library (auto-detected for the running OS/arch -
- * see VectorLiteFfi::defaultLibraryPath()) and skips (rather than fails)
- * when this environment genuinely can't exercise it: no "ffi" extension,
- * an unsupported platform (e.g. macOS has no shipped binary yet), or
- * ffi.enable not set to "true" in php.ini.
- */
-function enableVectorLiteFfiOrSkip(): void
-{
-    if (! extension_loaded('ffi')) {
-        test()->markTestSkipped('The "ffi" extension is not loaded.');
-    }
-
-    config()->set('vector-lite.ffi.enabled', true);
-    config()->set('vector-lite.ffi.library_path', null);
-    VectorLiteFfi::reset();
-
-    if (! VectorLiteFfi::isAvailable()) {
-        test()->markTestSkipped(
-            'FFI is not usable here - no shipped library for '.PHP_OS_FAMILY.'/'.php_uname('m').
-            ', or ffi.enable is not "true" in php.ini.'
-        );
-    }
-}
-
 beforeEach(fn () => VectorLiteFfi::reset());
 
 afterEach(fn () => VectorLiteFfi::reset());
@@ -87,4 +62,23 @@ it('routes VectorLite::cosineSimilarityBinary through FFI once enabled, with the
     $withFfi = VectorLite::cosineSimilarityBinary($binaryA, $binaryB);
 
     expect(round($withFfi, 4))->toBe(round($withoutFfi, 4));
+});
+
+it('refuses vectors that C would read past the end of', function () {
+    enableVectorLiteFfiOrSkip();
+
+    // Different lengths, or not whole floats: no call into C.
+    expect(fn () => VectorLiteFfi::dotProduct(pack('f*', 1, 2, 3), pack('f*', 1, 2)))->toThrow(InvalidArgumentException::class);
+    expect(fn () => VectorLiteFfi::dotProduct("\x00\x00\x80?\x00", "\x00\x00\x80?\x00"))->toThrow(InvalidArgumentException::class);
+    expect(VectorLiteFfi::dotProduct('', ''))->toBe(0.0);
+
+    if (! VectorLiteFfi::supportsBatch()) {
+        return;
+    }
+
+    expect(fn () => VectorLiteFfi::nearest(pack('f*', 1, 0), pack('f*', 1, 0), 0))->toThrow(InvalidArgumentException::class);
+    expect(fn () => VectorLiteFfi::nearest(pack('f*', 1, 0), pack('f*', 1, 0, 1), 2))->toThrow(InvalidArgumentException::class);
+    expect(fn () => VectorLiteFfi::nearest(pack('f*', 1, 0)."\x00\x00", pack('f*', 1, 0), 2))->toThrow(InvalidArgumentException::class);
+    expect(fn () => VectorLiteFfi::kmeans(pack('f*', 1, 0, 0, 1), pack('f*', 1, 0, 0), 2, 5))->toThrow(InvalidArgumentException::class);
+    expect(VectorLiteFfi::nearest(pack('f*', 1, 0, 0, 1), pack('f*', 0, 1, 1, 0), 2)[0])->toBe([1, 0]);
 });

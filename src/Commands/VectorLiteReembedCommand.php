@@ -3,13 +3,12 @@
 namespace ThaKladd\VectorLite\Commands;
 
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\Schema;
+use ThaKladd\VectorLite\Commands\Concerns\ResolvesVectorModels;
 use ThaKladd\VectorLite\Enums\EmbeddingInputType;
 use ThaKladd\VectorLite\Exceptions\EmbeddingException;
 use ThaKladd\VectorLite\Models\VectorModel;
 use ThaKladd\VectorLite\Services\EmbeddingService;
 use ThaKladd\VectorLite\VectorLite;
-use Throwable;
 
 /**
  * Re-embeds a model's rows with the currently configured embedding endpoint,
@@ -23,6 +22,8 @@ use Throwable;
  */
 class VectorLiteReembedCommand extends Command
 {
+    use ResolvesVectorModels;
+
     public $signature = 'vector-lite:reembed
         {model : The VectorModel class, e.g. "App\\Models\\Link" or just "Link"}
         {--chunk=100 : Rows per batch - one embedding request per batch}
@@ -59,7 +60,7 @@ class VectorLiteReembedCommand extends Command
         $chunkSize = max(1, (int) $this->option('chunk'));
         $onlyStale = (bool) $this->option('only-stale');
         $keepClusters = (bool) $this->option('keep-clusters');
-        $hasClusters = Schema::hasTable($prototype->getClusterTableName());
+        $clustering = VectorLite::clustering($prototype);
         $hashColumn = $modelClass::embedHashColumn();
 
         $this->info("Embedding {$modelClass} with [{$config->model}], {$config->dimensions} dimensions, via {$config->endpoint()}");
@@ -70,7 +71,7 @@ class VectorLiteReembedCommand extends Command
 
         try {
             $modelClass::query()->chunkById($chunkSize, function ($models) use (
-                $service, $config, $onlyStale, $keepClusters, $hasClusters, $hashColumn, $bar, &$stats
+                $service, $config, $onlyStale, $keepClusters, $clustering, $hashColumn, $bar, &$stats
             ) {
                 $pending = [];
                 foreach ($models as $model) {
@@ -106,8 +107,8 @@ class VectorLiteReembedCommand extends Command
                         $model->timestamps = false;
                         $model->saveQuietly();
 
-                        if ($keepClusters && $hasClusters) {
-                            (new VectorLite($model))->processUpdated($model);
+                        if ($keepClusters && $clustering !== null) {
+                            $clustering->processUpdated($model);
                         }
 
                         $stats['re-embedded']++;
@@ -130,50 +131,24 @@ class VectorLiteReembedCommand extends Command
         $this->newLine(2);
         $this->table(['Rows', 'Count'], collect($stats)->map(fn ($count, $label) => [$label, $count])->values()->all());
 
-        if ($hasClusters && ! $keepClusters && $stats['re-embedded'] > 0) {
-            $this->rebuildClusters($prototype);
+        if ($clustering !== null && ! $keepClusters && $stats['re-embedded'] > 0) {
+            $this->rebuildClusters($prototype, $clustering);
         }
 
         return self::SUCCESS;
     }
 
-    private function rebuildClusters(VectorModel $prototype): void
+    private function rebuildClusters(VectorModel $prototype, VectorLite $clustering): void
     {
         $modelClass = get_class($prototype);
         $this->info("Rebuilding the clusters in [{$prototype->getClusterTableName()}]...");
 
         $bar = $this->output->createProgressBar($modelClass::query()->whereNotNull($modelClass::vectorColumn())->count());
         $bar->start();
-        $clustered = (new VectorLite($prototype))->rebuildClusters(fn () => $bar->advance());
+        $clustered = $clustering->rebuildClusters(fn () => $bar->advance());
         $bar->finish();
         $this->newLine(2);
 
-        $clusters = $prototype->getClusterModel()->newQuery()->count();
-        $this->info("Clustered {$clustered} rows into {$clusters} clusters.");
-    }
-
-    /**
-     * @return class-string<VectorModel>|null
-     */
-    private function resolveModelClass(string $name): ?string
-    {
-        $name = ltrim($name, '\\');
-        $candidates = [$name];
-
-        try {
-            $namespace = $this->laravel->getNamespace();
-            $candidates[] = $namespace.'Models\\'.$name;
-            $candidates[] = $namespace.$name;
-        } catch (Throwable) {
-            // No detectable application namespace - only a fully-qualified name works.
-        }
-
-        foreach ($candidates as $candidate) {
-            if (class_exists($candidate) && is_subclass_of($candidate, VectorModel::class)) {
-                return $candidate;
-            }
-        }
-
-        return null;
+        $this->info("Clustered {$clustered} rows into {$clustering->clusterCount()} clusters.");
     }
 }

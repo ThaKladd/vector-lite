@@ -12,6 +12,7 @@ use ThaKladd\VectorLite\Exceptions\EmbeddingException;
 use ThaKladd\VectorLite\QueryBuilders\VectorLiteQueryBuilder;
 use ThaKladd\VectorLite\Services\EmbeddingService;
 use ThaKladd\VectorLite\Traits\HasVector;
+use ThaKladd\VectorLite\VectorLite;
 
 abstract class VectorModel extends Model implements HasVectorType
 {
@@ -52,6 +53,27 @@ abstract class VectorModel extends Model implements HasVectorType
                 $vectorSmallColumns,
             ));
         }
+    }
+
+    /**
+     * Deletes the model. A clustered one in a transaction: which cluster its
+     * row is in is read, the row deleted and that cluster's count lowered
+     * together, so a split or a rebuild can't move the row in between. A
+     * soft delete only saves the model, and isn't wrapped.
+     *
+     * @return bool|null
+     */
+    public function delete()
+    {
+        if (
+            ! $this->exists
+            || (method_exists($this, 'isForceDeleting') && ! $this->isForceDeleting())
+            || VectorLite::clustering($this) === null
+        ) {
+            return parent::delete();
+        }
+
+        return $this->getConnection()->transaction(fn () => parent::delete());
     }
 
     /**

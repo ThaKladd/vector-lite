@@ -145,3 +145,40 @@ it('vectorQuery() returns a working builder on SQLite but throws off of it', fun
 
     expect(fn () => $mysqlVectorModel->vectorQuery())->toThrow(RuntimeException::class);
 });
+
+it('matches nothing with includeModels() given only models that were never saved', function () {
+    $this->fillVectorTable(5, 36);
+
+    expect(Vector::query()->includeModels([new Vector])->get())->toHaveCount(0);
+    expect(Vector::query()->includeModels(collect([new Vector]))->get())->toHaveCount(0);
+    expect(Vector::query()->includeModels([])->get())->toHaveCount(5);
+});
+
+it('filters on the similarity with havingSimilarity() in a query that does not group', function () {
+    $this->fillVectorTable(10, 36);
+    $vector = $this->createVectorArray(36);
+
+    // Halfway between two similarities: a bound float has 14 digits, so a
+    // threshold taken from a row can come out a hair below that row's own.
+    $similarities = Vector::query()->selectSimilarity($vector)->get()->pluck('similarity')->sort()->values();
+    $threshold = ($similarities[4] + $similarities[5]) / 2;
+
+    $alias = Vector::query()->selectSimilarity($vector)->havingSimilarity(null, '>', $threshold)->get();
+    $computed = Vector::query()->havingSimilarity($vector, '>', $threshold)->get();
+
+    expect($alias)->toHaveCount(5);
+    expect($alias->every(fn ($row) => $row->similarity > $threshold))->toBeTrue();
+    expect($computed->pluck('id')->sort()->values()->all())->toBe($alias->pluck('id')->sort()->values()->all());
+});
+
+it('does not leave out a row because a model that is not that row has its key', function () {
+    $this->fillVectorTable(5, 36);
+    $row = Vector::query()->orderBy('id')->firstOrFail();
+
+    // Never saved, but with the key and the vector of a row.
+    $probe = new Vector;
+    $probe->setRawAttributes($row->getAttributes());
+
+    expect(Vector::query()->searchBestByVector($probe, 1)->first()->id)->toBe($row->id);
+    expect(Vector::query()->searchBestByVector($row, 1)->first()->id)->not->toBe($row->id);
+});

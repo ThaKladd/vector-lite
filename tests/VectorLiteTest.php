@@ -124,7 +124,14 @@ it('can do clustering of vectors - sqlite', function () {
 
     $bestCluster = Vector::findBestClustersByVector($vectorModel->vector);
     $this->assertNotNull($bestCluster);
-    $this->assertTrue($bestCluster->id === $vectorModel->vector_cluster_id || $bestCluster->similarity > 0.9);
+    // The closest centroid: at least as close as that of the model's own
+    // cluster, which need not be the closest one (a split gives a row the
+    // closer of two halves, and centroids move as rows join).
+    $allClusters = $vectorModel->getBestClusters(DB::table('vector_clusters')->count());
+    $this->assertSame($allClusters->first()->id, $bestCluster->id);
+    $ownCluster = $allClusters->firstWhere('id', $vectorModel->vector_cluster_id);
+    $this->assertNotNull($ownCluster);
+    $this->assertGreaterThanOrEqual(round($ownCluster->similarity, 5), round($bestCluster->similarity, 5));
 
     $similarVector = Vector::findBestByVector($vectorModel->vector);
     $this->assertNotNull($similarVector);
@@ -141,14 +148,25 @@ it('can do clustering of vectors - sqlite', function () {
     $this->assertCount(3, $bestVectors);
     $this->assertTrue($bestVectors->first()->similarity > $bestVectors->last()->similarity);
 
-    $startTime = microtime(true);
-    $bestVectors = Vector::searchBestByVector($vectorModel->vector, 10);
-    $normalSearchTime = round(microtime(true) - $startTime, 6);
-
-    $startTime = microtime(true);
     $bestVectors = Vector::filterByClosestClusters()->searchBestByVector($vectorModel->vector, 10);
-    $limitedSearchTime = round(microtime(true) - $startTime, 6);
-    $this->assertTrue($normalSearchTime > $limitedSearchTime);
+    $this->assertCount(10, $bestVectors);
+
+    // The best of several runs each, taken in turns: the table is small and
+    // both searches take about a millisecond, so one-off work (reading the
+    // centroids the first time) or a busy machine would otherwise decide the
+    // outcome.
+    $normalSearchTime = $limitedSearchTime = INF;
+    for ($round = 0; $round < 15; $round++) {
+        $startTime = microtime(true);
+        Vector::searchBestByVector($vectorModel->vector, 10);
+        $normalSearchTime = min($normalSearchTime, microtime(true) - $startTime);
+
+        $startTime = microtime(true);
+        Vector::filterByClosestClusters()->searchBestByVector($vectorModel->vector, 10);
+        $limitedSearchTime = min($limitedSearchTime, microtime(true) - $startTime);
+    }
+
+    $this->assertTrue($normalSearchTime > $limitedSearchTime, "A search of the closest clusters ({$limitedSearchTime}s) was not faster than a search of every row ({$normalSearchTime}s)");
 });
 
 it('can do clustering of vectors - mysql', function () {
@@ -182,11 +200,29 @@ it('can do clustering of vectors - mysql', function () {
 
     $bestCluster = $vectorModel->findBestCluster();
     $this->assertNotNull($bestCluster);
-    $this->assertTrue($bestCluster->id === $vectorModel->vector_cluster_id || $bestCluster->similarity > 0.9);
+    // The closest centroid: at least as close as that of the model's own
+    // cluster, which need not be the closest one (a split gives a row the
+    // closer of two halves, and centroids move as rows join).
+    $allClusters = $vectorModel->getBestClusters(DB::table('vector_clusters')->count());
+    $this->assertSame($allClusters->first()->id, $bestCluster->id);
+    $ownCluster = $allClusters->firstWhere('id', $vectorModel->vector_cluster_id);
+    $this->assertNotNull($ownCluster);
+    $this->assertGreaterThanOrEqual(round($ownCluster->similarity, 5), round($bestCluster->similarity, 5));
 
     $similarVector = $vectorModel->findBestVectorMatch();
     $this->assertNotNull($similarVector);
-    $this->assertEquals($vectorModel->vector_cluster_id, $similarVector->vector_cluster_id);
+    $this->assertNotEquals($vectorModel->id, $similarVector->id);
+
+    // The best match is looked for in the closest clusters - the model's own
+    // among them - so it is at least as good as the best one in its own cluster.
+    $ownCluster = Vector::query()
+        ->where('vector_cluster_id', $vectorModel->vector_cluster_id)
+        ->whereKeyNot($vectorModel->id)
+        ->get();
+    if ($ownCluster->isNotEmpty()) {
+        $bestInOwnCluster = $ownCluster->findBestByVector($vectorModel);
+        $this->assertGreaterThanOrEqual(round($bestInOwnCluster->similarity, 5), round($similarVector->similarity, 5));
+    }
 
     $bestClusters = $vectorModel->getBestClusters(5);
     $this->assertTrue($bestClusters->last()->similarity < $bestClusters->first()->similarity);

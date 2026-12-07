@@ -2,9 +2,9 @@
 
 namespace ThaKladd\VectorLite;
 
+use Illuminate\Database\Events\TransactionRolledBack;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Support\Stringable;
 use Spatie\LaravelPackageTools\Package;
@@ -12,22 +12,33 @@ use Spatie\LaravelPackageTools\PackageServiceProvider;
 use ThaKladd\VectorLite\Commands\MakeVectorLiteClusterCommand;
 use ThaKladd\VectorLite\Commands\VectorLiteClusterCommand;
 use ThaKladd\VectorLite\Commands\VectorLiteMakeCommand;
+use ThaKladd\VectorLite\Commands\VectorLiteReclusterCommand;
 use ThaKladd\VectorLite\Commands\VectorLiteReembedCommand;
+use ThaKladd\VectorLite\Commands\VectorLiteStatusCommand;
 use ThaKladd\VectorLite\Services\EmbeddingService;
+use ThaKladd\VectorLite\Support\ClusterIndex;
+use ThaKladd\VectorLite\Support\SqliteFunctions;
 
 class VectorLiteServiceProvider extends PackageServiceProvider
 {
     public function boot()
     {
         // Implementing the idea from here: https://www.splitbrain.org/blog/2023-08/15-using_sqlite_as_vector_store_in_php
-        // TODO: If not SQLite, the columns can still be there - but not the methods, and the QueryBuilder. The Collection can provide the job as well.
-        if (DB::connection()->getDriverName() === 'sqlite') {
-            $pdo = DB::connection()->getPdo();
-            $createFunction = method_exists($pdo, 'createFunction') ? 'createFunction' : 'sqliteCreateFunction';
+        // The COSIM/COSIM_CACHE SQL functions, on every SQLite connection - as
+        // each one connects, so this opens no database connection by itself.
+        SqliteFunctions::boot($this->app);
 
-            $pdo->{$createFunction}('COSIM_CACHE', [VectorLite::class, 'cosineSimilarityBinaryCache']);
-            $pdo->{$createFunction}('COSIM', [VectorLite::class, 'cosineSimilarityBinary']);
-        }
+        // What was read about the clusters inside a transaction that is
+        // rolled back may no longer be true.
+        $this->app['events']->listen(TransactionRolledBack::class, static function (TransactionRolledBack $event): void {
+            ClusterIndex::reset($event->connection);
+        });
+
+        // With a "cache_driver": the similarities computed in this request or
+        // job are written to it once, here, instead of one write per comparison.
+        $this->app->terminating(static function (): void {
+            VectorLite::persistCache();
+        });
 
         /**
          * @method Blueprint vectorLiteColumns(string $column, ?int $dimensions = null, bool $fixed = false)
@@ -114,6 +125,8 @@ class VectorLiteServiceProvider extends PackageServiceProvider
             VectorLiteClusterCommand::class,
             MakeVectorLiteClusterCommand::class,
             VectorLiteReembedCommand::class,
+            VectorLiteReclusterCommand::class,
+            VectorLiteStatusCommand::class,
         ]);
 
         // A fresh service per resolve, built from the current vector-lite.embeddings config.

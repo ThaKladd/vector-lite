@@ -16,6 +16,17 @@ class SqlValidator
     }
 
     /**
+     * Validate a name that goes into SQL as an identifier (a column alias):
+     * letters, digits and underscores, not starting with a digit.
+     */
+    public static function validateIdentifier(string $identifier): void
+    {
+        if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $identifier) !== 1) {
+            throw new \InvalidArgumentException("Invalid identifier [$identifier] provided: use letters, digits and underscores.");
+        }
+    }
+
+    /**
      * Validate the direction to avoid SQL injection or mistakes.
      */
     public static function validateDirection(string $direction): void
