@@ -2,6 +2,50 @@
 
 All notable changes to `vector-lite` will be documented in this file.
 
+## v1.0.0 - Clustering rewrite and the math in C - 2026-12-07
+
+The first stable release: from here on vector-lite follows semantic versioning. Clusters are made with k-means, the math runs in C wherever PHP allows it, and PostgreSQL, PHP 8.5 and PHP 8.6 are supported.
+
+Nothing in your own code has to change, but four steps once give you the speed. [UPGRADING.md](https://github.com/ThaKladd/vector-lite/blob/v1.0.0/UPGRADING.md) has them, and every change in detail.
+
+### Upgrading
+
+1. On SQLite, add an index on each `{model}_cluster_id` column.
+2. Rebuild the clusters once per clustered model: `php artisan vector-lite:recluster "App\Models\Link"`. The table stays usable while it runs.
+3. Add the new `vector_lite_cluster_versions` table: `php artisan vendor:publish --tag=vector-lite-migrations`, then `php artisan migrate`.
+4. Run `php artisan vector-lite:status`. It says whether the math runs in C or in PHP, and what would make searches faster.
+
+### Breaking changes
+
+- FFI is on by default (`VECTOR_LITE_FFI_ENABLED`). Similarities are the same as in PHP up to the last digits of a float.
+- On PHP 8.4+ with Laravel 11+, `COSIM` is a C function inside SQLite wherever the connection can load an extension (`VECTOR_LITE_SQLITE_EXTENSION=false` turns it off). SQLite searches then use neither `COSIM_CACHE` nor the similarity cache.
+- `filterByClosestClusters()` without an argument searches the square root of the number of clusters, not 1 (`clusters_to_search`).
+- A cluster's vector is its centroid, and `rebuildClusters()` is k-means over the whole table.
+- `vector-lite.cache_driver` reads `VECTOR_LITE_CACHE_DRIVER`, no longer `CACHE_DRIVER`.
+- The Laravel AI SDK methods have Laravel's defaults: `whereVectorSimilarTo()` has a minimum similarity of 0.6 and orders by similarity, `whereVectorDistanceLessThan()` keeps a row at exactly the maximum, `selectVectorDistance()` names its column `{column}_distance`, and `SimilaritySearch::usingModel()` has 0.6 and a limit of 15.
+- Aliases (`selectVectorDistance(as:)`, `similarity_alias`) must be plain names. Similarities stay within -1 and 1. A limit of 0 returns no rows.
+- The `exclude_self_by_default` config key is gone. It never had an effect.
+- Generated migrations make the `_norm` and `_match` columns `double()`. On Laravel 10 with MySQL, widen the existing ones (see UPGRADING.md).
+
+### Added
+
+- Clusters made by k-means: 100,000 vectors of 768 floats in about 4 seconds with FFI, where 0.5.1 took 360 seconds. A cluster search over them takes under 10 ms.
+- A small C library, prebuilt for Linux x86-64, Linux ARM64 and Windows x86-64, used through FFI and as an SQLite extension. It uses AVX where the CPU has it, with results that are the same to the bit.
+- The `vector-lite:recluster` and `vector-lite:status` commands, and `filterByClosestClusters()` on the query builder.
+- The `vector_lite_cluster_versions` table, so a process sees with one lookup that another one changed the clusters.
+- PostgreSQL support, next to MySQL and MariaDB.
+- PHP 8.5 and 8.6.
+
+### Fixed
+
+- `filterByClosestClusters()` returned nothing.
+- Cluster counts drifted with concurrent saves and deletes, during rebuilds, and with models loaded before their row was moved.
+- `findBestVectorMatch()` threw away its SQL search on SQLite.
+- `COSIM` was only registered on the default connection at boot. It is now on every SQLite connection, also after a reconnect, and nothing connects at boot.
+- Vectors were stored as text on SQLite, which a UTF-16 database changed, and were cut off on PostgreSQL.
+- The similarity cache grew without bound, and wrote the whole cache to the store once per row.
+- `saveOrIgnore()`, `null` in the older casts, and rolling back the cluster migration on Laravel 10 and 11.0 with SQLite.
+
 ## v0.5.1 - SQLite compatibility fix - 2026-11-29
 
 Registers `COSIM` and `COSIM_CACHE` via `Pdo\Sqlite::createFunction()` when available and falls back to `sqliteCreateFunction()` for legacy PDO connections.
