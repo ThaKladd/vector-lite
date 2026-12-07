@@ -35,6 +35,8 @@ php artisan vendor:publish --tag=vector-lite-migrations
 php artisan migrate
 ```
 
+In 1.0.0 this tag published nothing; it works from 1.0.1 on. On 1.0.0, copy `vendor/thakladd/vector-lite/database/migrations/create_vector_lite_cluster_versions_table.php.stub` to `database/migrations/` under a dated name (`2026_12_07_000000_create_vector_lite_cluster_versions_table.php`, say) instead.
+
 If your clustered models are on another connection than the default one, set `$connection` in the migration first. Without the table everything works as before: the check counts the clusters instead, and a change made by another process can take up to 30 seconds to be seen. Migrations made by `vector-lite:cluster` from now on add the table.
 
 ### 4. Look at the status

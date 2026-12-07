@@ -22,9 +22,14 @@ use ThaKladd\VectorLite\Support\SqliteFunctions;
 class VectorLiteServiceProvider extends PackageServiceProvider
 {
     /**
+     * Runs at the end of PackageServiceProvider::boot(), which publishes what
+     * configurePackage() declares. Don't override boot() or register()
+     * themselves: without the parent's, the package is never configured and
+     * vendor:publish has nothing under the vector-lite tags.
+     *
      * @return void
      */
-    public function boot()
+    public function packageBooted()
     {
         // Implementing the idea from here: https://www.splitbrain.org/blog/2023-08/15-using_sqlite_as_vector_store_in_php
         // The COSIM/COSIM_CACHE SQL functions, on every SQLite connection - as
@@ -119,17 +124,18 @@ class VectorLiteServiceProvider extends PackageServiceProvider
             $this->dropVectorLiteColumns($column, $reduced);
         });
 
-        $this->publishes([
-            __DIR__.'/../config/vector-lite.php' => config_path('vector-lite.php'),
-        ], 'vector-lite-config');
-
         $this->registerStrToEmbeddingsMacro();
         $this->registerCollectionRerankMacro();
     }
 
-    public function register()
+    /**
+     * Runs at the end of PackageServiceProvider::register(), after the config
+     * was merged.
+     *
+     * @return void
+     */
+    public function packageRegistered()
     {
-        $this->mergeConfigFrom(__DIR__.'/../config/vector-lite.php', 'vector-lite');
         $this->commands([
             VectorLiteMakeCommand::class,
             VectorLiteClusterCommand::class,
@@ -209,11 +215,12 @@ class VectorLiteServiceProvider extends PackageServiceProvider
          *
          * More info: https://github.com/spatie/laravel-package-tools
          */
+        // Merges config/vector-lite.php, and publishes it under the tag
+        // vector-lite-config and the migration under vector-lite-migrations.
+        // The commands are registered in packageRegistered().
         $package
             ->name('vector-lite')
             ->hasConfigFile()
-            ->hasViews()
-            ->hasMigration('create_vector_lite_cluster_versions_table')
-            ->hasCommand(VectorLiteClusterCommand::class);
+            ->hasMigration('create_vector_lite_cluster_versions_table');
     }
 }
