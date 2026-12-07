@@ -6,12 +6,15 @@ use Illuminate\Console\Command;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Str;
+use ThaKladd\VectorLite\Commands\Concerns\ReadsArguments;
 use ThaKladd\VectorLite\VectorLite;
 
 use function Laravel\Prompts\select;
 
 class VectorLiteClusterCommand extends Command
 {
+    use ReadsArguments;
+
     public $signature = 'vector-lite:cluster {table : The name of the base table}';
 
     public $description = 'Create a cluster for a vector column in a table';
@@ -24,7 +27,7 @@ class VectorLiteClusterCommand extends Command
     public function handle(): int
     {
         $timestamp = date('Y_m_d_His');
-        $forTableName = $this->argument('table');
+        $forTableName = $this->stringArgument('table');
         $modelClass = 'App\\Models\\'.Str::singular(Str::studly($forTableName));
         $clusterModelClass = $modelClass.'Cluster';
         $clusterModelTable = Str::singular(Str::snake($forTableName)).'_clusters';

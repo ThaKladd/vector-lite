@@ -3,6 +3,7 @@
 namespace ThaKladd\VectorLite\Commands;
 
 use Illuminate\Console\Command;
+use ThaKladd\VectorLite\Commands\Concerns\ReadsArguments;
 use ThaKladd\VectorLite\Commands\Concerns\ResolvesVectorModels;
 use ThaKladd\VectorLite\Enums\EmbeddingInputType;
 use ThaKladd\VectorLite\Exceptions\EmbeddingException;
@@ -23,6 +24,7 @@ use Throwable;
  */
 class VectorLiteReembedCommand extends Command
 {
+    use ReadsArguments;
     use ResolvesVectorModels;
 
     public $signature = 'vector-lite:reembed
@@ -35,9 +37,10 @@ class VectorLiteReembedCommand extends Command
 
     public function handle(): int
     {
-        $modelClass = $this->resolveModelClass((string) $this->argument('model'));
+        $model = $this->stringArgument('model');
+        $modelClass = $this->resolveModelClass($model);
         if ($modelClass === null) {
-            $this->error("VectorLite: [{$this->argument('model')}] is not a VectorModel class.");
+            $this->error("VectorLite: [{$model}] is not a VectorModel class.");
 
             return self::FAILURE;
         }
