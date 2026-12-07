@@ -292,9 +292,12 @@ it('can transform a vector', function () {
     $this->assertTrue(is_array($normalizedVector));
     $this->assertTrue(is_string($binaryVector));
     $arrayVector = VectorLite::binaryVectorToArray($binaryVector);
-    $this->assertEquals(round(array_sum($arrayVector), 4), round(array_sum($normalizedVector), 4));
+    // Packed as 4-byte floats: the same numbers up to float precision (sums
+    // measured at most 5e-7 apart), not to the 4th decimal - rounding both
+    // sums failed when they fell either side of a rounding boundary.
+    expect(array_sum($arrayVector))->toEqualWithDelta(array_sum($normalizedVector), 1e-5);
     $denormalizedVector = VectorLite::denormalize($arrayVector, $norm);
-    $this->assertEquals(round(array_sum($vector), 4), round(array_sum($denormalizedVector), 4));
+    expect(array_sum($denormalizedVector))->toEqualWithDelta(array_sum($vector), 1e-5);
     $reducedVectorRPM = ReduceBy::RPM->reduceVector($vector, 6);
     $this->assertEquals(count($reducedVectorRPM), 6);
     $reducedVectorCA = ReduceBy::CHUNKED_AGGREGATION->reduceVector($vector, 6);
