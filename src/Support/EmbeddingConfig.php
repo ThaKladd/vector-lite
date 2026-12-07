@@ -178,11 +178,15 @@ final class EmbeddingConfig
     /**
      * Cache key for Embeddings::for(...)->cache(): the same identity plus
      * the input type and the prefix that type gets, so a query and a
-     * document embedding of the same text never share an entry.
+     * document embedding of the same text never share an entry - and the
+     * endpoint: two servers may serve different models under one name.
+     * (The embed_hash leaves the endpoint out on purpose: moving the same
+     * model to another server stales nothing.)
      */
     public function cacheKey(string $input, EmbeddingInputType $type): string
     {
         $key = [
+            'endpoint' => $this->endpoint(),
             'model' => $this->model,
             'dimensions' => $this->dimensions,
             'type' => $type->value,
@@ -202,11 +206,17 @@ final class EmbeddingConfig
         return strtolower((string) parse_url($url, PHP_URL_HOST));
     }
 
+    /**
+     * @param  array<string, mixed>  $changes
+     */
     private function copy(array $changes): self
     {
         return new self(...array_merge(get_object_vars($this), $changes));
     }
 
+    /**
+     * @param  array<int|string, mixed>  $value
+     */
     private static function encode(array $value): string
     {
         return json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
@@ -227,6 +237,9 @@ final class EmbeddingConfig
         return strtolower($name);
     }
 
+    /**
+     * @return array<string, mixed>
+     */
     private static function providerSettings(string $name): array
     {
         $providers = array_change_key_case((array) config('vector-lite.embeddings.providers', []), CASE_LOWER);

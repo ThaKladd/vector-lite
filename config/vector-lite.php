@@ -232,13 +232,28 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | COSIM in C on SQLite
+    |--------------------------------------------------------------------------
+    |
+    | The same library is also an SQLite extension that makes COSIM - the
+    | similarity in every SQLite search - a C function, so SQLite no longer
+    | calls into PHP for every row. It needs neither the "ffi" extension nor
+    | php.ini settings, only a PDO that can load extensions: PHP 8.4 or later
+    | with Laravel 11 or later (it opens SQLite with PDO::connect() there),
+    | and an SQLite that allows it (most do). Anywhere else, or when it
+    | doesn't load, COSIM stays the PHP function, with the same results.
+    */
+    'sqlite_extension' => env('VECTOR_LITE_SQLITE_EXTENSION', true),
+
+    /*
+    |--------------------------------------------------------------------------
     | Embeddings caching
     |--------------------------------------------------------------------------
     |
     | Mirrors Laravel AI SDK's config('ai.caching.embeddings') shape, for the
     | Embeddings::for(...)->cache()->generate() / Str::toEmbeddings(cache: ...)
     | helpers. When 'cache' is enabled, every generated embedding is cached
-    | (keyed on model, dimensions, and the input text) for 'ttl' seconds,
+    | (keyed on the endpoint, model, dimensions, input type and text) for 'ttl' seconds,
     | unless a call overrides the duration with ->cache(seconds: ...).
     */
     'caching' => [
@@ -248,14 +263,4 @@ return [
             'ttl' => 60 * 60 * 24 * 30, // 30 days
         ],
     ],
-
-    /*
-     * --------------------------------------------------------------------------
-     * Other settings
-     * --------------------------------------------------------------------------
-     *
-     * exclude_self_by_default: If, when doing a vector query on an existing model,
-     * wether not exclude or include the current model by default.
-     */
-    'exclude_self_by_default' => false,
 ];

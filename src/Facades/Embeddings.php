@@ -5,7 +5,7 @@ namespace ThaKladd\VectorLite\Facades;
 use Illuminate\Support\Facades\Facade;
 
 /**
- * @method static \ThaKladd\VectorLite\Embeddings for(array $inputs)
+ * @method static \ThaKladd\VectorLite\Embeddings for(array<int|string, string|\Stringable>|string $inputs)
  *
  * @see \ThaKladd\VectorLite\Embeddings
  */

@@ -142,8 +142,13 @@ it('sizes its sample to the number of clusters, within what fits in memory', fun
     // Enough vectors per cluster...
     expect(KMeans::sampleSize(10, 64 * 4))->toBeGreaterThanOrEqual(5000);
     expect(KMeans::sampleSize(1000, 64 * 4))->toBeGreaterThanOrEqual(20000);
-    // ...but not more than fit, however long the vectors are - and never fewer than clusters.
-    expect(KMeans::sampleSize(1000, 100000 * 4))->toBeLessThan(5000)->toBeGreaterThanOrEqual(1000);
+    // ...but never more than fit in memory: not for long vectors, and not for
+    // more clusters than that (clusters_size = 1 on 100,000 rows of 768).
+    $memory = fn (int $bytes) => VectorLiteFfi::supportsBatch() ? $bytes * 2 : ($bytes >> 2) * 16 + 128;
+    foreach ([[1000, 100000 * 4], [142858, 768 * 4]] as [$clusters, $bytes]) {
+        expect(KMeans::sampleSize($clusters, $bytes))->toBeGreaterThan(0);
+        expect(KMeans::sampleSize($clusters, $bytes) * $memory($bytes))->toBeLessThanOrEqual(64 * 1024 * 1024);
+    }
 })->with('ffi');
 
 it('finds the closest centroid of every vector in one call to the C library', function () {

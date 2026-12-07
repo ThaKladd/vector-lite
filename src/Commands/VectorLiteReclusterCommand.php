@@ -21,7 +21,7 @@ class VectorLiteReclusterCommand extends Command
 
     public $signature = 'vector-lite:recluster
         {model : The VectorModel class, e.g. "App\\Models\\Link" or just "Link"}
-        {--chunk=500 : Rows read, and moved in one transaction, at a time}
+        {--chunk=2000 : Rows read, and moved in one transaction, at a time}
         {--reproject : Compute the reduced vector every row is clustered by again first - after changing clustering_dimensions or reduction_method}';
 
     public $description = 'Rebuild a model\'s clusters from all of its rows at once, for faster and better cluster searches';

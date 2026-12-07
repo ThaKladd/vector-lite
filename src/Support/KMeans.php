@@ -62,7 +62,7 @@ class KMeans
     /**
      * PHP path: the centroids as lists of floats.
      *
-     * @var list<list<float>>
+     * @var list<array<int, float>>
      */
     private array $centroids = [];
 
@@ -154,7 +154,7 @@ class KMeans
     {
         $points = [];
         foreach ($vectors as $vector) {
-            $points[] = array_values(unpack('f*', $vector));
+            $points[] = array_values(unpack('f*', $vector) ?: []);
         }
 
         [, , $centroidLeft, $centroidRight] = self::bisect($points, array_keys($points), $dimension);
@@ -214,7 +214,9 @@ class KMeans
     /**
      * How many vectors (of $bytes each) train() wants for this many clusters:
      * enough to place every centroid well, few enough to stay fast - and to
-     * fit in memory - on a big table.
+     * fit in memory - on a big table. The memory wins: with more clusters
+     * than fit, train() finds fewer, and the rebuild cuts the clusters that
+     * get too big afterwards.
      */
     public static function sampleSize(int $clusters, int $bytes): int
     {
@@ -228,7 +230,7 @@ class KMeans
             $each = ($bytes >> 2) * 16 + 128;
         }
 
-        return max($clusters, min($wanted, intdiv(self::SAMPLE_MEMORY, max(1, $each))));
+        return max(1, min($wanted, intdiv(self::SAMPLE_MEMORY, max(1, $each))));
     }
 
     /**
@@ -273,7 +275,7 @@ class KMeans
         $similarities = [];
 
         foreach ($vectors as $vector) {
-            $point = array_values(unpack('f*', $vector));
+            $point = array_values(unpack('f*', $vector) ?: []);
 
             // Down the tree to a first centroid...
             $node = $this->tree === [] ? -1 : 0;
@@ -343,7 +345,7 @@ class KMeans
 
         $points = [];
         foreach ($vectors as $vector) {
-            $points[] = array_values(unpack('f*', $vector));
+            $points[] = array_values(unpack('f*', $vector) ?: []);
         }
 
         // Keep cutting groups in two until none is larger than this. The cuts
@@ -427,6 +429,7 @@ class KMeans
         }
 
         $this->centroids = $centroids;
+        /** @var list<array{0: list<float>, 1: int, 2: int}> $tree a node's sides are only ever set to node or leaf numbers */
         $this->tree = $tree;
         $this->neighbours = $total > 1 ? self::neighbours($centroids, $dimension) : [[0]];
         $this->count = $total;
@@ -437,7 +440,7 @@ class KMeans
      *
      * @param  array<int, list<float>>  $points
      * @param  list<int>  $keys  which of the points
-     * @return array{0: list<int>, 1: list<int>, 2: list<float>, 3: list<float>} the keys and the centroid of each half
+     * @return array{0: list<int>, 1: list<int>, 2: array<int, float>, 3: array<int, float>} the keys and the centroid of each half
      */
     private static function bisect(array $points, array $keys, int $dimension): array
     {
@@ -579,7 +582,7 @@ class KMeans
     /**
      * @param  array<int, list<float>>  $points
      * @param  list<int>  $keys
-     * @param  list<float>  $reference
+     * @param  array<int, float>  $reference
      */
     private static function leastSimilar(array $points, array $keys, array $reference, int $dimension): int
     {
@@ -601,7 +604,7 @@ class KMeans
      *
      * @param  array<int, list<float>>  $points
      * @param  list<int>  $keys
-     * @return list<float>
+     * @return array<int, float>
      */
     private static function mean(array $points, array $keys, int $dimension): array
     {
@@ -617,8 +620,8 @@ class KMeans
     }
 
     /**
-     * @param  list<float>  $vector
-     * @return list<float>|null null for a vector without a direction
+     * @param  array<int, float>  $vector
+     * @return array<int, float>|null null for a vector without a direction
      */
     private static function normalized(array $vector, int $dimension): ?array
     {
@@ -638,7 +641,7 @@ class KMeans
     /**
      * Per centroid, the centroids closest to it, itself first.
      *
-     * @param  list<list<float>>  $centroids
+     * @param  list<array<int, float>>  $centroids
      * @return list<list<int>>
      */
     private static function neighbours(array $centroids, int $dimension): array

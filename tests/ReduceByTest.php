@@ -124,3 +124,49 @@ it('ignores a packed copy that does not belong to the JSON file, and writes a ne
     unlink($packed);
     @unlink($json.'.lock');
 });
+
+it('says which method reduces text when a vector method is given a string', function (ReduceBy $method) {
+    expect(fn () => $method->reduceVector('some text', 6))
+        ->toThrow(InvalidArgumentException::class, 'only ReduceBy::NEW_EMBEDDING reduces text');
+})->with([ReduceBy::RPM, ReduceBy::CHUNKED_AGGREGATION]);
+
+it('makes the same projection matrix for the same sizes on every machine, and leaves mt_rand() alone', function () {
+    $make = new ReflectionMethod(ReduceBy::class, 'loadOrCreateMatrix');
+    $dir = sys_get_temp_dir().'/vector-lite-matrix-'.uniqid();
+    mkdir($dir);
+
+    try {
+        // The app's own sequence goes on as if no matrix was made in between.
+        mt_srand(42);
+        $expected = [mt_rand(), mt_rand(), mt_rand()];
+        mt_srand(42);
+        $make->invoke(null, "{$dir}/a.json", "{$dir}/a.bin", 7, 29);
+        expect([mt_rand(), mt_rand(), mt_rand()])->toBe($expected);
+        mt_srand();
+
+        // Another machine, with a storage folder of its own; and other sizes.
+        $make->invoke(null, "{$dir}/b.json", "{$dir}/b.bin", 7, 29);
+        $make->invoke(null, "{$dir}/c.json", "{$dir}/c.bin", 8, 29);
+
+        $a = json_decode((string) file_get_contents("{$dir}/a.json"), true);
+        $c = json_decode((string) file_get_contents("{$dir}/c.json"), true);
+        expect(file_get_contents("{$dir}/b.json"))->toBe(file_get_contents("{$dir}/a.json"))
+            ->and(file_get_contents("{$dir}/b.bin"))->toBe(file_get_contents("{$dir}/a.bin"))
+            ->and($a)->toHaveCount(7)
+            ->and($c)->toHaveCount(8)
+            ->and(array_slice($c, 0, 7))->not->toBe($a);
+
+        // The values of these sizes, as PHP 8.3 to 8.6 make them, with glibc and musl.
+        expect($a[0][0])->toBe(0.4651534271934704)
+            ->and($a[6][28])->toBe(-0.5045656186057815);
+
+        $values = array_merge(...$a);
+        expect($values)->toHaveCount(7 * 29)
+            ->and(min($values))->toBeGreaterThanOrEqual(-1.0)
+            ->and(max($values))->toBeLessThanOrEqual(1.0)
+            ->and(count(array_unique($values)))->toBe(7 * 29);
+    } finally {
+        array_map('unlink', glob("{$dir}/*") ?: []);
+        rmdir($dir);
+    }
+});

@@ -5,6 +5,8 @@ on:
     paths:
       - "**.php"
       - "phpstan.neon.dist"
+      - "phpstan-ci.neon.dist"
+      - "phpstan-baseline.neon"
       - ".github/workflows/phpstan.yml"
   pull_request:
   workflow_dispatch:

@@ -1,0 +1,38 @@
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * The connection of your clustered models, when it is not the default one.
+     *
+     * @var string|null
+     */
+    protected $connection = null;
+
+    /**
+     * vector-lite keeps a copy of the clusters in every process, and checks it
+     * against one row of this table before it uses it: every change of a
+     * model's clusters counts that model's version up. Without the table the
+     * check counts the clusters, which takes longer the more there are.
+     */
+    public function up(): void
+    {
+        if (Schema::hasTable('vector_lite_cluster_versions')) {
+            return;
+        }
+
+        Schema::create('vector_lite_cluster_versions', function (Blueprint $table) {
+            $table->string('cluster_table')->primary();
+            $table->unsignedBigInteger('version')->default(0);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('vector_lite_cluster_versions');
+    }
+};

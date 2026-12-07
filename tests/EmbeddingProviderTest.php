@@ -176,6 +176,26 @@ it('returns the embeddings in input order, following the response "index"', func
     expect(array_column($rows, 'embedding'))->toBe([[1.0, 0.0], [0.0, 1.0]]);
 });
 
+it('refuses a response it cannot match to the inputs, or with a vector that is no list', function () {
+    config()->set('vector-lite.default_dimensions', 2);
+    $responses = [
+        // Both rows say they are the second input.
+        ['data' => [['index' => 1, 'embedding' => [0.0, 1.0]], ['index' => 1, 'embedding' => [1.0, 0.0]]]],
+        // A JSON object where a list belongs.
+        ['data' => [['index' => 0, 'embedding' => ['x' => 1, 'y' => 0]], ['index' => 1, 'embedding' => [1.0, 0.0]]]],
+        // No index at all: the order received.
+        ['data' => [['embedding' => [0.0, 1.0]], ['embedding' => [1.0, 0.0]]]],
+    ];
+    Http::fake(['*' => function () use (&$responses) {
+        return Http::response(array_shift($responses));
+    }]);
+    $service = app(EmbeddingService::class);
+
+    expect(fn () => $service->createEmbeddings(['first', 'second']))->toThrow(EmbeddingException::class, 'do not name every input once');
+    expect(fn () => $service->createEmbeddings(['first', 'second']))->toThrow(EmbeddingException::class, 'missing or not a list of floats');
+    expect(array_column($service->createEmbeddings(['first', 'second']), 'embedding'))->toBe([[0.0, 1.0], [1.0, 0.0]]);
+});
+
 it('treats OpenAI without any API key as unconfigured: saving skips embedding instead of a TypeError', function () {
     config()->set('vector-lite.openai.api_key', null);
     Http::fake();
@@ -304,7 +324,7 @@ it('rejects an unknown provider and failover lists instead of silently using ano
     Http::assertNothingSent();
 });
 
-it('keys the Embeddings cache on model, dimensions and input type', function () {
+it('keys the Embeddings cache on endpoint, model, dimensions and input type', function () {
     config()->set('cache.stores.array', ['driver' => 'array']);
     config()->set('vector-lite.caching.embeddings.store', 'array');
     $this->fakeEmbeddingApi();
@@ -315,8 +335,12 @@ it('keys the Embeddings cache on model, dimensions and input type', function () 
     Embeddings::for(['same text'])->dimensions(12)->cache()->generate(); // other dimensions
     config()->set('vector-lite.embeddings.model', 'another-model');
     Embeddings::for(['same text'])->cache()->generate(); // another model
+    // Another server, that serves a model of the same name.
+    config()->set('vector-lite.embeddings.url', 'http://other-server:11434/v1');
+    config()->set('vector-lite.embeddings.api_key', null);
+    Embeddings::for(['same text'])->cache()->generate();
 
-    Http::assertSentCount(4);
+    Http::assertSentCount(5);
 });
 
 // --- embed_hash identity -------------------------------------------------

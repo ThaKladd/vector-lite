@@ -27,13 +27,61 @@ jobs:
         php: [8.4]
         laravel: [13.*, 12.*, 11.*, 10.*]
         stability: [prefer-lowest, prefer-stable]
+        # Laravel 11.0 came before PHP 8.4: its oldest release prints PHP 8.4
+        # deprecations of its own, which failOnRisky fails on in whichever test
+        # loads that class first. Its oldest release runs on PHP 8.3 below.
+        exclude:
+          - php: 8.4
+            laravel: 11.*
+            stability: prefer-lowest
         include:
           - laravel: 13.*
             testbench: 11.*
             carbon: ^3.8.4
-          # Newest PHP against the newest Laravel 13.x release.
+          # The lowest PHP the package supports, with the oldest and the newest Laravel.
+          - os: ubuntu-latest
+            php: 8.3
+            laravel: 10.*
+            stability: prefer-lowest
+            testbench: ^8.22
+            carbon: ^2.73.0
+          - os: ubuntu-latest
+            php: 8.3
+            laravel: 13.*
+            stability: prefer-stable
+            testbench: 11.*
+            carbon: ^3.8.4
+          - os: ubuntu-latest
+            php: 8.3
+            laravel: 11.*
+            stability: prefer-lowest
+            testbench: 9.*
+            carbon: ^2.73.0
+          # PHP 8.5 with Laravel 13 (its first and its newest release) and 12.
+          # Not with Laravel 11 (its test skeleton uses a constant 8.5
+          # deprecates) or 10 (it does not install on 8.5).
           - os: ubuntu-latest
             php: 8.5
+            laravel: 13.*
+            stability: prefer-stable
+            testbench: 11.*
+            carbon: ^3.8.4
+          - os: ubuntu-latest
+            php: 8.5
+            laravel: 13.*
+            stability: prefer-lowest
+            testbench: 11.*
+            carbon: ^3.8.4
+          - os: ubuntu-latest
+            php: 8.5
+            laravel: 12.*
+            stability: prefer-stable
+            testbench: 10.*
+            carbon: ^3.8.4
+          # PHP 8.6 only with Laravel 13: Laravel 11 and 12 call spl_object_hash(),
+          # which 8.6 deprecates, and failOnRisky turns that output into a failure.
+          - os: ubuntu-latest
+            php: 8.6
             laravel: 13.*
             stability: prefer-stable
             testbench: 11.*
@@ -62,6 +110,19 @@ jobs:
           --health-interval=10s
           --health-timeout=5s
           --health-retries=3
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -70,7 +131,7 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, soap, intl, gd, exif, iconv, imagick, fileinfo, ffi
+          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, pdo_pgsql, bcmath, soap, intl, gd, exif, iconv, imagick, fileinfo, ffi
           ini-values: ffi.enable=true
           coverage: none
 
@@ -105,3 +166,25 @@ jobs:
           MYSQL_DATABASE: test_db
           MYSQL_USER: root
           MYSQL_PASSWORD: root
+          PGSQL_HOST: 127.0.0.1
+          PGSQL_PORT: 5432
+          PGSQL_DATABASE: test_db
+          PGSQL_USER: postgres
+          PGSQL_PASSWORD: postgres
+
+      # Everything done in C has a PHP twin, used where C can't be: test that too.
+      - name: Execute tests in plain PHP (no FFI, no SQLite extension)
+        run: vendor/bin/pest --ci
+        env:
+          VECTOR_LITE_FFI_ENABLED: false
+          VECTOR_LITE_SQLITE_EXTENSION: false
+          MYSQL_HOST: 127.0.0.1
+          MYSQL_PORT: 3306
+          MYSQL_DATABASE: test_db
+          MYSQL_USER: root
+          MYSQL_PASSWORD: root
+          PGSQL_HOST: 127.0.0.1
+          PGSQL_PORT: 5432
+          PGSQL_DATABASE: test_db
+          PGSQL_USER: postgres
+          PGSQL_PASSWORD: postgres

@@ -14,10 +14,19 @@ use ThaKladd\VectorLite\Models\VectorModel;
  */
 class ClusterCache
 {
+    /**
+     * @var array<string, self>
+     */
     public static array $instances = [];
 
+    /**
+     * @var VectorModelCollection<VectorModel>|null
+     */
     public ?VectorModelCollection $objects = null;
 
+    /**
+     * @var array<int|string, int|string>|null
+     */
     public ?array $objectKeys = [];
 
     public static function getInstance(string $modelClass): self
@@ -40,13 +49,11 @@ class ClusterCache
      */
     public function fetchAllFromDb(): static
     {
-        if ($this->objects === null) {
-            $this->objects = $this->modelClass::all()->keyBy('id');
-        }
+        $objects = $this->objects ??= new VectorModelCollection($this->modelClass::all()->keyBy('id')->all());
 
-        $newClusters = $this->modelClass::whereNotIn('id', $this->objects->keys()->all())->get();
+        $newClusters = $this->modelClass::whereNotIn('id', $objects->keys()->all())->get();
         if ($newClusters->isNotEmpty()) {
-            $this->objects = $this->objects->merge($newClusters->keyBy('id'));
+            $this->objects = $objects->merge($newClusters->keyBy('id'));
         }
 
         return $this;
@@ -54,6 +61,7 @@ class ClusterCache
 
     public function add(VectorModel $modelVector): static
     {
+        $this->objects ??= new VectorModelCollection;
         $this->objects[$modelVector->getKey()] = $modelVector;
 
         return $this;
@@ -83,16 +91,20 @@ class ClusterCache
             $this->add($model);
         }
 
-        return $this->objects[$id];
+        /** @var VectorModel the add() above put it there */
+        return $this->objects?->get($id);
     }
 
+    /**
+     * @param  array<int, float|int>|string|VectorModel  $modelVector
+     */
     public function findBestByVector(array|string|VectorModel $modelVector): ?Model
     {
         if (! isset($this->objects)) {
             $this->fetchAllFromDb();
         }
 
-        return $this->objects->findBestByVector($modelVector);
+        return $this->objects?->findBestByVector($modelVector);
     }
 
     public function persist(): void

@@ -105,6 +105,21 @@ class VectorLiteFfi
     }
 
     /**
+     * The library to use: "vector-lite.ffi.library_path", or the one shipped
+     * for this platform. Null when there is none. Whether FFI can load it
+     * is another matter: the SQLite extension doesn't need FFI.
+     */
+    public static function libraryPath(): ?string
+    {
+        $configured = config('vector-lite.ffi.library_path');
+        if (is_string($configured) && $configured !== '') {
+            return is_file($configured) ? $configured : null;
+        }
+
+        return self::defaultLibraryPath();
+    }
+
+    /**
      * The prebuilt library shipped for the running OS/architecture, if any.
      * Covers Linux (x86_64/aarch64 - the library links against nothing, so
      * it runs the same under glibc or musl) and Windows x86_64. macOS has no
@@ -207,8 +222,8 @@ class VectorLiteFfi
         $library->vl_nearest($points, $count, $centroids, $k, $dimension, $indexes, $similarities);
 
         return [
-            array_values(unpack('l*', \FFI::string($indexes, $count * 4))),
-            array_values(unpack('f*', \FFI::string($similarities, $count * 4))),
+            array_values(unpack('l*', \FFI::string($indexes, $count * 4)) ?: []),
+            array_values(unpack('f*', \FFI::string($similarities, $count * 4)) ?: []),
         ];
     }
 
@@ -233,7 +248,7 @@ class VectorLiteFfi
 
         // The centroids are written to, so they need a buffer of their own -
         // a PHP string must never be modified through a pointer.
-        $bytes = $k * $size;
+        $bytes = strlen($centroids); // $k * $size: batchSize() checked it is whole vectors
         $centroidBuffer = $library->new("char[{$bytes}]");
         \FFI::memcpy($centroidBuffer, $centroids, $bytes);
 
@@ -247,9 +262,9 @@ class VectorLiteFfi
 
         return [
             'centroids' => \FFI::string($centroidBuffer, $bytes),
-            'assignment' => array_values(unpack('l*', \FFI::string($indexes, $count * 4))),
-            'similarity' => array_values(unpack('f*', \FFI::string($similarities, $count * 4))),
-            'counts' => array_values(unpack('l*', \FFI::string($counts, $k * 4))),
+            'assignment' => array_values(unpack('l*', \FFI::string($indexes, $count * 4)) ?: []),
+            'similarity' => array_values(unpack('f*', \FFI::string($similarities, $count * 4)) ?: []),
+            'counts' => array_values(unpack('l*', \FFI::string($counts, $k * 4)) ?: []),
         ];
     }
 

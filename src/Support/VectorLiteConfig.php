@@ -69,6 +69,10 @@ class VectorLiteConfig
 
     public readonly ?string $openaiApiKey;
 
+    /**
+     * "exclude_self_by_default": no longer in the config, since it has never
+     * changed what a query does.
+     */
     public readonly bool $excludeSelfByDefault;
 
     /**

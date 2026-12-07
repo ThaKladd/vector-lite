@@ -15,7 +15,7 @@ The idea was heavily inspired by an article by [Andreas Gohr](https://www.splitb
 
 The package has tried to improve the speeds drastically from what the article suggested by a few methods of normalizing, binary packing, caching, optional clustering, smaller cluster vectors, and by doing the math in a small C library instead of in PHP whenever your PHP allows it.
 
-The package is still on its way to version 1.0, so things can change from one release to the next. When they do, [UPGRADING](UPGRADING.md) tells you what to do about it.
+From version 1.0 the package follows [semantic versioning](https://semver.org): a change that needs something from you only comes with a new major version, and [UPGRADING](UPGRADING.md) tells you what to do about it.
 
 ### What can it do?
 
@@ -35,10 +35,10 @@ With VectorLite you can get the power of vectors within your existing SQLite dat
 
 ## Requirements
 
--   PHP 8.3 or newer
+-   PHP 8.3 or newer (tested up to 8.6)
 -   Laravel 10, 11, 12 or 13
 -   SQLite. It also runs on other databases like MySQL, but slower - see [Other databases than SQLite](#other-databases-than-sqlite)
--   Not required, but it makes everything a lot faster: PHP's `ffi` extension - see [FFI](#ffi-the-math-in-c)
+-   Not required, but they make everything a lot faster: PHP 8.4 or newer, where SQLite does the math of a search in C, and PHP's `ffi` extension - see [The math in C](#the-math-in-c)
 
 ## Usage
 
@@ -115,6 +115,7 @@ return [
         'enabled' => env('VECTOR_LITE_FFI_ENABLED', true),
         'library_path' => env('VECTOR_LITE_FFI_LIBRARY_PATH'),
     ],
+    'sqlite_extension' => env('VECTOR_LITE_SQLITE_EXTENSION', true),
     'caching' => [
         'embeddings' => [
             'cache' => env('VECTOR_LITE_CACHE_EMBEDDINGS', false),
@@ -122,7 +123,6 @@ return [
             'ttl' => 60 * 60 * 24 * 30,
         ],
     ],
-    'exclude_self_by_default' => false,
 ];
 ```
 
@@ -278,25 +278,25 @@ $matches = Link::query()
 
 ### How it works
 
--   Every cluster has a centroid, which is the average of the vectors in it. A new row joins the cluster with the centroid closest to it. When a cluster grows past `clusters_size` rows it is cut in two, and when a cluster loses its last row it is removed. All of this happens when you save and delete your models - a few small queries per save.
+-   Every cluster has a centroid: the average of the vectors that were in it when it was made, or last cut in two. A new row joins the cluster with the centroid closest to it, without moving the centroid. When a cluster grows past `clusters_size` rows it is cut in two, and when a cluster loses its last row it is removed. All of this happens when you save and delete your models - a few small queries per save. A rebuild (see below) makes every centroid the exact average again.
 -   A search compares its vector with the centroids (they are kept in memory, and with FFI it is a single call to C), picks the closest clusters, and only compares with the rows in those. Rows that are not in any cluster (yet) are always compared too.
 -   The price you pay: a good match that sits in a cluster further away is missed. If you search more clusters you find more of them, but it takes longer.
 
 ### How many clusters to search
 
-Without a number, `filterByClosestClusters()` searches the square root of the number of clusters - 19 out of 341 for instance, which is about 6% of a table with 100,000 rows. You can change it for all searches with `clusters_to_search` in the config (`VECTOR_LITE_CLUSTERS_TO_SEARCH`), or for one query with `->filterByClosestClusters(30)`.
+Without a number, `filterByClosestClusters()` searches the square root of the number of clusters - 19 out of 343 for instance, which is about 6% of a table with 100,000 rows. You can change it for all searches with `clusters_to_search` in the config (`VECTOR_LITE_CLUSTERS_TO_SEARCH`), or for one query with `->filterByClosestClusters(30)`.
 
 There are two things that decide how many of the true best matches a cluster search finds (the numbers are from 100,000 real embeddings with 768 dimensions, more of them under [How fast is it?](#how-fast-is-it)):
 
--   **How many clusters you search.** 3 clusters find 58% of the 10 best matches in about 2.5 ms, 10 find 75% in 6.4 ms, 19 (the default) find 83% in 12 ms and 30 find 88% in 17 ms.
--   **What the clusters are made from.** By default the rows are clustered by a reduced copy of their vector (`clustering_dimensions`, 64 floats). That is small, and fast in plain PHP, but it is only an approximation of the real vector. With `'use_clustering_dimensions' => false` the clusters are made from the vectors themselves, and the same search finds 96% instead of 83% in the same time. With FFI this costs very little (making the clusters for 100,000 rows takes 8 seconds instead of 4-5), so if finding the very best matches matters to you, turn it off. Rebuild the clusters after you change it (see below).
+-   **How many clusters you search.** 3 clusters find 48% of the 10 best matches in about 2 ms, 10 find 70% in 5 ms, 19 (the default) find 81% in 8.6 ms and 30 find 86% in 14 ms.
+-   **What the clusters are made from.** By default the rows are clustered by a reduced copy of their vector (`clustering_dimensions`, 64 floats). That is small, and fast in plain PHP, but it is only an approximation of the real vector. With `'use_clustering_dimensions' => false` the clusters are made from the vectors themselves, and the same search finds 95% instead of 81% in about the same time. With FFI this costs very little (making the clusters for 100,000 rows takes 6 seconds instead of 4), so if finding the very best matches matters to you, turn it off. Rebuild the clusters after you change it (see below).
 
 Turning it **on** for tables that were made while it was off needs three more columns, on the model's table and on its cluster table, before you rebuild (vector-lite tells you so if they are missing):
 
 ```php
 Schema::table('links', function (Blueprint $table) {
     $table->binary('vector_small')->nullable();
-    $table->float('vector_small_norm')->nullable();
+    $table->double('vector_small_norm')->nullable();
     $table->string('vector_small_hash')->nullable()->index();
 });
 ```
@@ -311,7 +311,7 @@ Clusters that have grown row by row are good, but clusters that are made from al
 php artisan vector-lite:recluster "App\Models\Link"
 ```
 
-It runs k-means over the table (100,000 rows: 4-5 seconds with FFI, about 8 in plain PHP). You can keep using the table while it runs - rows that are saved or deleted in the meantime end up in the right place. Add `--reproject` to compute the reduced vector of every row again first - needed after changing `reduction_method`; it happens by itself when `clustering_dimensions` no longer matches what is stored. From code it is `VectorLite::clustering(new Link)->rebuildClusters()`.
+It runs k-means over the table (100,000 rows: about 4 seconds with FFI, 7 in plain PHP). You can keep using the table while it runs - rows that are saved or deleted in the meantime end up in the right place. Add `--reproject` to compute the reduced vector of every row again first - needed after changing `reduction_method`; it happens by itself when `clustering_dimensions` no longer matches what is stored. From code it is `VectorLite::clustering(new Link)->rebuildClusters()`.
 
 **Loading many rows at once?** Then insert them in bulk, past the model events, with the three vector columns filled in, and run `vector-lite:recluster` afterwards. That is much faster than saving them one by one, and it gives better clusters:
 
@@ -347,7 +347,20 @@ Schema::table('links', function (Blueprint $table) {
 });
 ```
 
-Without it, every cluster search reads the whole table (with 100,000 rows: around 70 ms instead of 12). `php artisan vector-lite:status` tells you when it is missing.
+Without it, every cluster search reads the whole table (with 100,000 rows: around 60 ms instead of 8). `php artisan vector-lite:status` tells you when it is missing.
+
+### The table of cluster versions
+
+Every PHP process keeps the centroids in memory, and before it uses them, it checks that no other process has changed the clusters in the meantime. With the table `vector_lite_cluster_versions`, that check reads one row. Without it, the check counts the clusters, which is more work the more clusters there are (26 µs instead of 1 µs with 368 clusters), and a change made by another process can go unnoticed for up to 30 seconds - the counts stay right, but a new row may join a cluster that is not quite the closest one.
+
+The migrations made by `vector-lite:cluster` add the table. If your clusters were set up by an earlier version, publish the migration and run it:
+
+```bash
+php artisan vendor:publish --tag=vector-lite-migrations
+php artisan migrate
+```
+
+The table is shared by all the clustered models in the database. If they are on another connection than the default one, set `$connection` in the migration before you run it. `php artisan vector-lite:status` tells you when the table is missing.
 
 ## Artisan commands
 
@@ -355,15 +368,15 @@ Without it, every cluster search reads the whole table (with 100,000 rows: aroun
 | --- | --- |
 | `vector-lite:make` | Asks for a model and makes the migration that adds the vector columns to its table. Offers to add clustering as well. |
 | `vector-lite:cluster {table}` | Makes the cluster table and the cluster model for a table that has vectors. |
-| `vector-lite:recluster {model}` | Rebuilds the clusters of a model from all of its rows at once. `--chunk=500` for how many rows it moves at a time, `--reproject` to compute the reduced vectors again first. |
+| `vector-lite:recluster {model}` | Rebuilds the clusters of a model from all of its rows at once. `--chunk=2000` for how many rows it moves at a time, `--reproject` to compute the reduced vectors again first. |
 | `vector-lite:reembed {model}` | Embeds the rows again, for instance after switching embedding model, and then rebuilds the clusters. `--chunk=100`, `--only-stale`, `--keep-clusters` - see [Switching models](#switching-models). |
-| `vector-lite:status {model?*}` | Shows how vector-lite runs here: FFI or PHP, the cache, the clusters of your models (all in `app/Models` if you name none), and what would make it faster. |
+| `vector-lite:status {model?*}` | Shows how vector-lite runs here: C or PHP (FFI, and COSIM in SQLite searches), the cache, the clusters of your models (all in `app/Models` if you name none), and what would make it faster. |
 
 The model can be given as `"App\Models\Link"` or just `Link`.
 
 ## Embedding providers
 
-vector-lite embeds text through any server with an OpenAI-style `POST /v1/embeddings` endpoint: OpenAI itself (the default), [Ollama](https://ollama.com), LM Studio, llama.cpp, vLLM or Text Embeddings Inference. Everything that embeds goes through that one configured endpoint: models with `$embedFields`, `Embeddings::for()`, `Str::toEmbeddings()`, reranking, text searches like `whereVectorSimilarTo('embedding', 'some text')`, and the `new_embedding` clustering reduction.
+vector-lite embeds text through any server with an OpenAI-style `POST /v1/embeddings` endpoint: OpenAI itself (the default), [Ollama](https://ollama.com), LM Studio, llama.cpp, vLLM or Text Embeddings Inference. Everything that embeds goes through that one configured endpoint: models with `$embedFields`, `Embeddings::for()`, `Str::toEmbeddings()`, reranking, and text searches like `whereVectorSimilarTo('embedding', 'some text')`.
 
 With nothing configured it behaves as before: OpenAI `text-embedding-3-small` at 1536 dimensions, with `OPENAI_API_KEY`.
 
@@ -405,7 +418,7 @@ If you published the config file before 0.5.0, it has its own hard-coded `'defau
   VECTOR_LITE_EMBEDDINGS_DOCUMENT_PREFIX="title: none | text: "
   ```
 
-  Model embeddings and the `new_embedding` reduction are documents. Text passed to the query builder (`whereVectorSimilarTo()` and friends) is a query. Reranking embeds the query as a query and the candidates as documents, in one request. `Embeddings::for()` embeds documents unless you call `->asQuery()`.
+  Model embeddings are documents. Text passed to the query builder (`whereVectorSimilarTo()` and friends) is a query. Reranking embeds the query as a query and the candidates as documents, in one request. `Embeddings::for()` embeds documents unless you call `->asQuery()`.
 - **Dimensions.** 1024 is the model's full size; a smaller value (say 512) halves storage, since Ollama honours the requested dimensions. If a server can't shorten its output, set `VECTOR_LITE_EMBEDDINGS_SEND_DIMENSIONS=false` and `VECTOR_LITE_DEFAULT_DIMENSIONS` to the model's native size.
 - **Keep Ollama's context small.** Its memory use grows with the context length times `OLLAMA_NUM_PARALLEL`, and OpenAI-style requests can't set `num_ctx`. Set it on the server instead, either `OLLAMA_CONTEXT_LENGTH=2048 ollama serve` or a Modelfile with `PARAMETER num_ctx 2048`. Size it to your longest embedding text: by default, Ollama truncates input that doesn't fit.
 
@@ -552,10 +565,10 @@ Using a solution like this is in theory much slower than a real vector database,
 
 The short version:
 
--   With FFI you don't need clustering before you are well past 10,000 vectors. Comparing with every row takes 12 ms at 10,000 vectors, and it finds exactly the best matches. The other databases are in the same range when they have to look at every row.
--   With clustering the search stays around 12 ms at 100,000 vectors. The price is that it does not find all of the best matches: 83% of them by default, and 96% if you let it cluster by the full vectors (see [Clustering](#clustering)).
+-   With the math in C you don't need clustering before you are well past 10,000 vectors. Comparing with every row takes 6.5 ms at 10,000 vectors, and it finds exactly the best matches. The other databases are in the same range when they have to look at every row.
+-   With clustering the search stays under 10 ms at 100,000 vectors. The price is that it does not find all of the best matches: 81% of them by default, and 95% if you let it cluster by the full vectors (see [Clustering](#clustering)).
 -   A real vector index, like HNSW in pgvector and Milvus, is still faster when the set is big: 2-4 ms at 100,000 vectors. If you are heading for millions of vectors, that is where you should go.
--   Without FFI it is PHP that does the math, and that is about 12 times slower. Then clustering pays off already at a thousand vectors or so.
+-   Without C it is PHP that does the math, and that is about 25 times slower. Then clustering pays off already at a thousand vectors or so.
 -   There is no network involved. Pinecone used 110 ms per search no matter the size, and almost all of that is the trip over the internet.
 -   The vectors live in the same database as the rest of your data, so a vector search can be combined with your normal `where`s and relations in one query.
 
@@ -563,23 +576,24 @@ The numbers below are for finding the 10 best matches among vectors with 768 dim
 
 ### vector-lite by itself
 
-| Vectors | Every row, PHP | Every row, FFI | Clusters, PHP  | Clusters, FFI  | Clusters on full vectors, FFI |
-| ------- | -------------- | -------------- | -------------- | -------------- | ----------------------------- |
-| 1,000   | 15.8 ms        | **1.2 ms**     | 10.9 ms (0.90) | 1.2 ms (0.91)  | 1.1 ms (0.98)                 |
-| 10,000  | 158 ms         | 12.4 ms        | 33 ms (0.82)   | 3.5 ms (0.87)  | **3.2 ms (0.97)**             |
-| 100,000 | 1.6 s          | 130 ms         | 105 ms (0.73)  | 11.8 ms (0.83) | **11.9 ms (0.96)**            |
+| Vectors | Every row, PHP | Every row, C | Clusters, PHP  | Clusters, C    | Clusters on full vectors, C |
+| ------- | -------------- | ------------ | -------------- | -------------- | --------------------------- |
+| 1,000   | 16.6 ms        | **0.75 ms**  | 11.4 ms (0.92) | 0.86 ms (0.90) | 0.97 ms (0.97)              |
+| 10,000  | 161 ms         | 6.5 ms       | 34 ms (0.82)   | 2.4 ms (0.86)  | **2.2 ms (0.96)**           |
+| 100,000 | 1.6 s          | 63 ms        | 104 ms (0.72)  | 8.6 ms (0.81)  | **8.5 ms (0.95)**           |
 
 -   "Every row" is a plain `searchBestByVector()`, and always finds the true best matches.
 -   "Clusters" is the same with `filterByClosestClusters()` in front and everything on its defaults: clusters of up to 500 rows made with `vector-lite:recluster`, the index on the cluster column, and the default number of clusters searched.
 -   "On full vectors" is with `use_clustering_dimensions` turned off.
--   "PHP" is with FFI turned off and nothing cached, like a web request that starts from scratch.
+-   "C" is with the math in C: `COSIM` as a function of SQLite (PHP 8.4 and newer) and FFI for the clusters - see [The math in C](#the-math-in-c). Where SQLite can't do it, FFI does the math of a search too, and that takes longer: 101 ms over every row at 100,000 vectors, and 11 ms with clusters.
+-   "PHP" is with both turned off and nothing cached, like a web request that starts from scratch.
 
 ### Next to the others
 
 |                                                 |          1,000 |         10,000 |        100,000 |
 | ----------------------------------------------- | -------------: | -------------: | -------------: |
-| **vector-lite**, every row (FFI)                |  1.2 ms (1.00) | 12.4 ms (1.00) |  130 ms (1.00) |
-| **vector-lite**, clusters on full vectors (FFI) |  1.1 ms (0.98) |  3.2 ms (0.97) | 11.9 ms (0.96) |
+| **vector-lite**, every row (C)                  | 0.75 ms (1.00) |  6.5 ms (1.00) |   63 ms (1.00) |
+| **vector-lite**, clusters on full vectors (C)   | 0.97 ms (0.97) |  2.2 ms (0.96) |  8.5 ms (0.95) |
 | pgvector, every row                             |  4.2 ms (1.00) | 37.6 ms (1.00) |  160 ms (1.00) |
 | pgvector, HNSW index                            |  1.1 ms (1.00) |  1.8 ms (0.99) |  2.1 ms (0.97) |
 | Turso / libSQL, every row                       |  3.1 ms (1.00) | 16.8 ms (1.00) |  147 ms (1.00) |
@@ -591,25 +605,67 @@ A word on where these come from, so you know how much to read into them. The num
 
 ### Building the clusters
 
-Making the clusters for a table (`vector-lite:recluster`) takes under a second for 10,000 rows, and 4-5 seconds for 100,000 rows with FFI (about 8 seconds in plain PHP). To compare: in the same benchmark, building the HNSW index in pgvector for 100,000 rows took 26 seconds, and the DiskANN index in libSQL 10 minutes.
+Making the clusters for a table (`vector-lite:recluster`) takes under a second for 10,000 rows, and about 4 seconds for 100,000 rows with FFI (7 seconds in plain PHP, and 6 seconds with FFI when the clusters are made from the full vectors). To compare: in the same benchmark, building the HNSW index in pgvector for 100,000 rows took 26 seconds, and the DiskANN index in libSQL 10 minutes.
 
 ### Insert speed
 
-Saving a model into a table with clusters takes about 2 ms, and it stays there when the table grows - it was the same at 10,000 and at 100,000 rows, where 99 of 100 saves took under 10 ms. A save that fills a cluster takes a bit longer, since the cluster is then cut in two. Without clusters a save is under a millisecond (0.65 ms in the benchmark).
+Saving a model into a table with clusters takes about 1.2 ms (in WAL mode - see below for how to make it faster still), and it stays there when the table grows - it was the same at 10,000 and at 100,000 rows, where 99 of 100 saves took under 7 ms. A save that fills a cluster takes a bit longer, since the cluster is then cut in two. On SQLite a new row is written and counted into its cluster in one transaction, so a save waits for the disk once. Without clusters a save is under a millisecond (0.65 ms in the benchmark).
 
 That is with the vector already made. Getting the embedding from your provider takes much longer than anything vector-lite does with it.
 
 If you are loading a lot of rows, don't save them one by one: insert them in bulk and run `php artisan vector-lite:recluster` once at the end - see [Clustering](#clustering).
 
-## FFI: the math in C
+### Two SQLite settings that help
 
-Cosine similarity is a loop over two arrays of floats, and that is exactly the kind of thing PHP is slow at. So vector-lite comes with a small C library (`resources/c/dot_product.c`, already built for **Linux x86_64 and aarch64** and **Windows x86_64**), and calls it through PHP's [FFI extension](https://www.php.net/manual/en/book.ffi.php) when it can. The vectors are handed over as they are stored, so nothing has to be unpacked into PHP arrays. That makes a search over every row about 12 times faster (100,000 vectors with 768 dimensions: 130 ms instead of 1.6 seconds), and it is also what makes building the clusters fast.
+Neither of these has anything to do with vector-lite itself, but both make a clear difference. The numbers are from the benchmark machine, and disks differ a lot here, so measure on yours.
 
-It is **on by default**, and you don't have to change any code. When it can't be used, everything runs in PHP instead, with the same results - up to the last digits of a float, since C adds the numbers up in another order. A vector compared with itself is 1.0 in C and can be 1.00000004 in PHP, so a similarity that lies exactly on a threshold can end up on either side of it. To see which of the two you have, and why:
+-   **WAL, with `synchronous` at `normal`.** In SQLite's default journal mode, every save waits for the disk several times. A save into a table with clusters took 4.2 ms in that mode, 1.2 ms in WAL mode, and 0.24 ms in WAL mode with `synchronous = normal` (deleting: 4.1 ms, 1.1 ms and 0.23 ms). The price of `normal`: after a power cut, the last saves before it can be gone - the database itself stays intact. In Laravel 11 and newer it is two keys in the connection's config:
+
+    ```php
+    'sqlite' => [
+        // ...
+        'journal_mode' => 'wal',
+        'synchronous' => 'normal',
+    ],
+    ```
+
+-   **Memory-mapped I/O.** With `mmap_size` set, SQLite reads the database file through memory instead of copying every page it needs. Searches over 100,000 rows got about a quarter to a third faster: 6.5 ms instead of 8.6 ms with clusters, and 43 ms instead of 63 ms over every row. It is set per connection, for instance in a service provider:
+
+    ```php
+    use Illuminate\Database\Events\ConnectionEstablished;
+    use Illuminate\Support\Facades\Event;
+
+    Event::listen(function (ConnectionEstablished $event) {
+        if ($event->connection->getDriverName() === 'sqlite') {
+            $event->connection->statement('pragma mmap_size = 1073741824'); // 1 GB
+        }
+    });
+    ```
+
+## The math in C
+
+Cosine similarity is a loop over two arrays of floats, and that is exactly the kind of thing PHP is slow at. So vector-lite comes with a small C library (`resources/c/dot_product.c`, already built for **Linux x86_64 and aarch64** and **Windows x86_64**), and uses it in two ways: inside SQLite, and through PHP's [FFI extension](https://www.php.net/manual/en/book.ffi.php). The vectors are handed over as they are stored, so nothing has to be unpacked into PHP arrays.
+
+Both are **on by default**, and you don't have to change any code. When they can't be used, everything runs in PHP instead. The similarities are the same, up to the last digits of a float, since C adds the numbers up in another order - so a similarity that lies exactly on a threshold can end up on either side of it. The clusters are not the same: k-means over the whole table would take minutes in PHP, so there they are made another way, and a search finds a few of the best matches less with them (see the table under [How fast is it?](#how-fast-is-it)). To see what you have, and why:
 
 ```bash
 php artisan vector-lite:status
 ```
+
+### Inside SQLite
+
+The library is also an SQLite extension. Loaded into SQLite, it makes `COSIM` - the similarity in every search - a function in C, so SQLite doesn't have to call PHP for every row it compares. A search over 100,000 vectors with 768 dimensions then takes 63 ms over every row and 8.6 ms with clusters, against 101 ms and 11 ms with FFI alone and 1.6 seconds and 104 ms in plain PHP. It doesn't need the `ffi` extension or anything in `php.ini`, so it also works in web requests where FFI is not allowed.
+
+What it needs:
+
+-   PHP 8.4 or newer, with Laravel 11 or newer. From PHP 8.4, Laravel opens SQLite with `PDO::connect()`, and that gives a connection that can load an extension.
+-   An SQLite that allows extensions to be loaded. Most do, and when yours doesn't, `vector-lite:status` tells you.
+-   A library for your platform, the same one as for FFI below.
+-   `VECTOR_LITE_SQLITE_EXTENSION=false` turns it off.
+
+### Through FFI
+
+Through FFI, the library does the math of a search where SQLite can't (101 ms instead of 1.6 seconds over 100,000 vectors), and the math of building the clusters: k-means, eight floats at a time on CPUs that have AVX. That is what makes a rebuild take seconds.
 
 What it needs:
 
@@ -632,19 +688,19 @@ Without FFI, `COSIM_CACHE` remembers the similarities it has calculated, and the
 
 If you set `VECTOR_LITE_CACHE_DRIVER` to one of your cache stores (`redis` for instance), the similarities are also kept between requests: they are written once when the request or job ends, and read back when they are first needed. A long-running worker can call `VectorLite::persistCache()` between its jobs.
 
-With FFI none of this is used - there the calculation is as fast as looking it up would be.
+With FFI none of this is used - there the calculation is as fast as looking it up would be. With `COSIM` inside SQLite, searches don't use it either; the methods on collections still do.
 
 ## Other databases than SQLite
 
 vector-lite is made for SQLite, where the similarity is calculated inside the query itself. Other databases don't have that function, so there the scopes on the query builder (`whereVector()`, `searchBestByVector()` and the rest) fail when the query runs. If you would rather be told right away, start the query with `$model->vectorQuery()`, which throws when the model is not on SQLite.
 
-What does work on any database (MySQL is the one in the test suite):
+What does work on any database (MySQL and PostgreSQL are in the test suite):
 
 -   Storing vectors, creating embeddings and clustering - all the same as on SQLite.
 -   The methods on the model: `getBestVectorMatches()`, `findBestVectorMatch()`, `getBestClusters()` and `findBestCluster()`. To find matches they read only the key and the vector of the rows, compare them in PHP (in C with FFI), and then load just the matches as models. With clusters, only the rows in the closest clusters are read.
 -   The methods on a collection of models that you have already loaded.
 
-It is the connection of the model that decides, not the default connection. So a model on a SQLite connection searches in SQL even when the rest of your application runs on MySQL, and the other way around. The `COSIM` functions are added to every SQLite connection when it connects, also after a reconnect, as under Octane.
+It is the connection of the model that decides, not the default connection. So a model on a SQLite connection searches in SQL even when the rest of your application runs on MySQL, and the other way around. The `COSIM` functions are added to every SQLite connection when it connects, also after a reconnect, as under Octane - and the C one is loaded there when it can be.
 
 ## Testing & Fixing
 
@@ -654,10 +710,10 @@ For running the PHPUnit tests:
 ddev composer test
 ```
 
-Everything that is done in C also exists in PHP, so run them without FFI too:
+Everything that is done in C also exists in PHP, so run them without C too:
 
 ```bash
-ddev exec "VECTOR_LITE_FFI_ENABLED=false vendor/bin/pest"
+ddev exec "VECTOR_LITE_FFI_ENABLED=false VECTOR_LITE_SQLITE_EXTENSION=false vendor/bin/pest"
 ```
 
 For fixing the code style with Pint:

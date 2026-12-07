@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Facade;
 use ThaKladd\VectorLite\QueryBuilders\VectorLiteQueryBuilder;
 use ThaKladd\VectorLite\Support\VectorLiteConfig;
 use ThaKladd\VectorLite\Tests\Helpers\VectorTestHelpers;
+use ThaKladd\VectorLite\Tests\Models\Document;
 use ThaKladd\VectorLite\Tests\Models\Vector;
 use ThaKladd\VectorLite\VectorLite;
 
@@ -106,8 +107,9 @@ it('clusters and searches a model on a second SQLite connection in that database
     expect(DB::table('vector_clusters')->count())->toBe(0);
     expectConsistentClusters(10, 'vectors', 'second');
 
-    $results = Vector::on('second')->filterByClosestClusters(2)->searchBestByVector($this->createVectorArray(36), 5);
-    expect($results)->toHaveCount(5);
+    // 4: two clusters hold at least 2 rows each (a split leaves a quarter on either side).
+    $results = Vector::on('second')->filterByClosestClusters(2)->searchBestByVector($this->createVectorArray(36), 4);
+    expect($results)->toHaveCount(4);
     expect($results->first()->getConnectionName())->toBe('second');
 
     $model = Vector::on('second')->firstOrFail();
@@ -170,3 +172,70 @@ it('has the SQL functions on a PDO that is used directly, before any query of La
 
     expect((float) $statement->fetchColumn())->toEqualWithDelta(1.0, 0.0001);
 });
+
+it('stores every vector exactly as it was packed, and reads it back', function (string $driver) {
+    if ($driver === 'sqlite in UTF-16') {
+        // SQLite keeps text in the database's encoding: packed bytes stored
+        // as text would be converted.
+        config()->set('database.connections.utf16', ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '', 'foreign_key_constraints' => true]);
+        config()->set('database.default', 'utf16');
+        DB::connection('utf16')->statement("pragma encoding = 'UTF-16le'");
+        expect(DB::connection('utf16')->selectOne('pragma encoding')->encoding)->toBe('UTF-16le');
+        $this->setUpDatabase();
+    } elseif ($driver !== 'sqlite') {
+        useDriverConnection($driver);
+        $this->setUpDatabase();
+    }
+
+    // Packed, these start with a zero byte, are no UTF-8 text, and have a
+    // backslash in them: none of it may change on the way in or out (on
+    // Postgres a bytea value bound as text did).
+    $packed = [];
+    foreach (['unit' => [1, 0], 'not text' => [0.9, 0.1], 'backslash' => [1, 0.008]] as $title => $start) {
+        // Quietly: the model would embed its title otherwise.
+        $model = new Vector(['title' => $title]);
+        $model->vector = array_pad($start, 36, 0.0);
+        $model->saveQuietly();
+        $packed[$title] = $model->getAttributes()['vector'];
+    }
+    expect(implode('', $packed))->toStartWith("\0")->toContain('\\');
+    expect(mb_check_encoding(implode('', $packed), 'UTF-8'))->toBeFalse();
+
+    foreach (Vector::query()->get() as $model) {
+        expect($model->getAttributes()['vector'])->toBe($packed[$model->title]);
+    }
+
+    $best = Vector::query()->where('title', 'unit')->firstOrFail()->getBestVectorMatches(2);
+    expect($best->pluck('title')->all())->toBe(['backslash', 'not text']);
+
+    // The AsVector cast, on a column of another name.
+    $document = Document::create(['title' => 'document', 'embedding' => array_pad([0.9, 0.1], 6, 0.0)]);
+    $loaded = Document::query()->findOrFail($document->id);
+    expect($loaded->getAttributes()['embedding'])->toBe($document->getAttributes()['embedding']);
+    expect($loaded->embedding)->toEqualWithDelta(array_pad([0.9, 0.1], 6, 0.0), 1e-6);
+})->with(['sqlite', 'sqlite in UTF-16', 'mysql', 'pgsql']);
+
+it('stores the vector of a model inserted with saveOrIgnore() as it was packed', function (string $driver) {
+    if (! method_exists(Model::class, 'saveOrIgnore')) {
+        $this->markTestSkipped('saveOrIgnore() came with Laravel 13.');
+    }
+    if ($driver === 'sqlite in UTF-16') {
+        config()->set('database.connections.utf16', ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '', 'foreign_key_constraints' => true]);
+        config()->set('database.default', 'utf16');
+        DB::connection('utf16')->statement("pragma encoding = 'UTF-16le'");
+        $this->setUpDatabase();
+    } elseif ($driver !== 'sqlite') {
+        useDriverConnection($driver);
+        $this->setUpDatabase();
+    }
+
+    // Starts with a zero byte, is no UTF-8 text, and has a backslash in it.
+    $document = new Document(['title' => 'document', 'embedding' => array_pad([1, 0.008], 6, 0.0)]);
+    expect($document->saveOrIgnore())->toBeTrue();
+
+    $loaded = Document::query()->findOrFail($document->id);
+    expect($loaded->getAttributes()['embedding'])->toBe($document->getAttributes()['embedding']);
+    if ($driver !== 'pgsql') {
+        expect(DB::table('documents')->where('id', $document->id)->selectRaw('typeof(embedding) as vl_type')->value('vl_type'))->toBe('blob');
+    }
+})->with(['sqlite', 'sqlite in UTF-16', 'pgsql']);

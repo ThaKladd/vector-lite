@@ -1,8 +1,10 @@
 <?php
 
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use ThaKladd\VectorLite\Support\VectorLiteConfig;
 use ThaKladd\VectorLite\Tests\Helpers\VectorTestHelpers;
 use ThaKladd\VectorLite\Tests\Models\Document;
@@ -80,6 +82,7 @@ it('skips up-to-date rows with --only-stale and leaves the clusters alone when n
 
     $this->artisan('vector-lite:reembed', ['model' => Vector::class, '--only-stale' => true])
         ->doesntExpectOutputToContain('Rebuilding the clusters')
+        ->expectsOutputToContain('vector-lite:recluster')
         ->assertSuccessful();
 
     expect(Http::recorded()->count())->toBe($before);
@@ -100,7 +103,12 @@ it('re-embeds every row without --only-stale', function () {
 it('catches up a few failed rows with --keep-clusters, without rebuilding every cluster', function () {
     seedEmbeddedVectors($this, 15);
     $clusterIds = VectorCluster::pluck('id')->sort()->values()->all();
-    $stale = Vector::query()->orderBy('id')->first();
+    // Not a row alone in its cluster: one that moves away from it takes the
+    // cluster with it, as it should.
+    $stale = Vector::query()
+        ->whereIn('vector_cluster_id', VectorCluster::query()->where('vector_count', '>', 1)->pluck('id'))
+        ->orderBy('id')
+        ->first();
     DB::table('vectors')->where('id', $stale->id)->update(['embed_hash' => null]);
     $before = Http::recorded()->count();
 
@@ -159,4 +167,50 @@ it('refuses models it cannot re-embed', function () {
     $this->artisan('vector-lite:reembed', ['model' => Vector::class])
         ->expectsOutputToContain('no embedding provider is configured')
         ->assertFailed();
+});
+
+it('leaves a row alone that was saved while its new embedding was being made', function () {
+    seedEmbeddedVectors($this, 6);
+    switchToLocalQwen(24);
+
+    // While the command waits for its batch, the app saves row 3 with a new
+    // title - which embeds it, with the new settings.
+    $saved = false;
+    Http::fake(['*' => function (Request $request) use (&$saved) {
+        if (! $saved) {
+            $saved = true;
+            $vector = Vector::query()->findOrFail(3);
+            $vector->title = 'changed meanwhile';
+            $vector->save();
+        }
+
+        return Http::response($this->embeddingResponse(
+            array_map(fn () => $this->createVectorArray((int) $request['dimensions']), (array) $request['input'])
+        ));
+    }]);
+
+    $this->artisan('vector-lite:reembed', ['model' => Vector::class, '--only-stale' => true])
+        ->assertSuccessful()
+        ->run();
+
+    // The command's embedding is of the old title: not written over the save's.
+    expect($saved)->toBeTrue();
+    expect(Vector::query()->findOrFail(3)->hasStaleEmbedding())->toBeFalse();
+    expect(Vector::all()->every(fn (Vector $vector) => ! $vector->hasStaleEmbedding()))->toBeTrue();
+});
+
+it('says how to rebuild the clusters when the rebuild after re-embedding fails', function () {
+    seedEmbeddedVectors($this, 6);
+    switchToLocalQwen(24);
+    $this->fakeEmbeddingApi();
+    // The cluster table can't take the reduced vectors: the rebuild refuses.
+    Schema::table('vector_clusters', fn (Blueprint $table) => $table->dropIndex('vector_clusters_vector_small_hash_index'));
+    Schema::table('vector_clusters', fn (Blueprint $table) => $table->dropColumn(['vector_small', 'vector_small_norm', 'vector_small_hash']));
+
+    $this->artisan('vector-lite:reembed', ['model' => Vector::class, '--only-stale' => true])
+        ->expectsOutputToContain('clusters were not rebuilt - they still hold vectors of the old embeddings. Once that is fixed: php artisan vector-lite:recluster')
+        ->assertFailed()
+        ->run();
+
+    expect(Vector::all()->every(fn (Vector $vector) => ! $vector->hasStaleEmbedding()))->toBeTrue();
 });

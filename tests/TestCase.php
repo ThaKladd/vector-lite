@@ -80,7 +80,15 @@ class TestCase extends Orchestra
         Schema::dropIfExists('documents');
         Schema::dropIfExists($tableName);
         Schema::dropIfExists($clusterTableName);
+        Schema::dropIfExists(VectorLite::CLUSTER_VERSIONS_TABLE);
         Schema::enableForeignKeyConstraints();
+
+        // As made by vector-lite:cluster. VECTOR_LITE_CLUSTER_VERSIONS=false
+        // runs the tests without it, as a database set up by an earlier
+        // version is until it is migrated.
+        if (filter_var(getenv('VECTOR_LITE_CLUSTER_VERSIONS') ?: 'true', FILTER_VALIDATE_BOOLEAN)) {
+            createClusterVersionsTable();
+        }
 
         Schema::create('others', function (Blueprint $table) {
             $table->id();
@@ -121,7 +129,7 @@ class TestCase extends Orchestra
                 ->constrained($clusterTableName)
                 ->after('id');
 
-            $table->float($foreignColumn.'_match')
+            $table->double($foreignColumn.'_match')
                 ->nullable()
                 ->after($foreignColumn.'_id');
         });

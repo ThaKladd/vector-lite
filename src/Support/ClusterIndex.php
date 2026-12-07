@@ -3,6 +3,8 @@
 namespace ThaKladd\VectorLite\Support;
 
 use Illuminate\Database\Connection;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Database\QueryException;
 use ThaKladd\VectorLite\VectorLite;
 use WeakMap;
 
@@ -12,16 +14,22 @@ use WeakMap;
  * comparison: one C call over all of them with FFI, a PHP loop without.
  * Works the same on every database.
  *
- * It is a copy, so it is checked on every use: a cluster vector only ever
- * changes together with a new cluster row (a split, a rebuild) or by losing
- * it (a cluster retired by a rebuild), so the number of clusters, the
- * number of them with a vector and the highest id tell whether the copy is
- * current. With keys that don't count up (random UUIDs) a split and a
- * deletion in between two uses could leave all three as they were, so a
- * copy is also read again once it is MAX_AGE seconds old.
+ * It is a copy, so it is checked on every use. With the table of cluster
+ * versions (VectorLite::CLUSTER_VERSIONS_TABLE) that is one row, read by its
+ * key: every change of the clusters counts its version up. Without it, a
+ * cluster vector only ever changes together with a new cluster row (a
+ * split, a rebuild) or by losing it (a cluster retired by a rebuild), so
+ * the number of clusters, the number of them with a vector and the highest
+ * id tell whether the copy is current - mostly: a split whose new cluster
+ * is emptied and deleted again in between two uses leaves all three as they
+ * were. Either way a copy is read again once it is MAX_AGE seconds old,
+ * which also covers clusters the app changes itself.
  *
  * Copies are kept per PDO object - per actual database - not per connection
- * name, so reconnecting to another database never reuses one.
+ * name, so reconnecting to another database never reuses one. A connection
+ * with a read replica gets two: what a row is placed by is read from the
+ * primary (a replica that lags could have it start a cluster that exists),
+ * what a search picks clusters by from wherever the connection reads.
  *
  * @internal
  */
@@ -57,27 +65,39 @@ class ClusterIndex
 
     private int $clusters = 0;
 
+    /**
+     * The query for the version of the clusters, made once.
+     */
+    private ?string $versionQuery = null;
+
     private function __construct(
         private readonly string $table,
         private readonly string $keyName,
         private readonly string $vectorColumn,
         private readonly ?string $fallbackColumn,
+        private readonly bool $numericKeys,
+        private readonly bool $write,
     ) {}
 
     /**
      * @param  string  $vectorColumn  the column of the cluster table with the vector rows are matched to
      * @param  string|null  $fallbackColumn  the column to take a cluster's vector from when it has none in $vectorColumn
+     * @param  bool  $numericKeys  whether the cluster keys are integers
+     * @param  bool  $write  for placing rows: read from the primary, never from a read replica
      */
-    public static function for(Connection $connection, string $table, string $keyName, string $vectorColumn, ?string $fallbackColumn = null): self
+    public static function for(Connection $connection, string $table, string $keyName, string $vectorColumn, ?string $fallbackColumn = null, bool $numericKeys = true, bool $write = false): self
     {
         self::$instances ??= new WeakMap;
 
+        // Without a read replica both read from the same place: one copy.
+        $write = $write && $connection->getRawReadPdo() !== null;
+
         $owner = self::owner($connection);
-        $key = $table.'|'.$keyName.'|'.$vectorColumn.'|'.$fallbackColumn;
+        $key = $table.'|'.$keyName.'|'.$vectorColumn.'|'.$fallbackColumn.'|'.($numericKeys ? 'i' : 's').($write ? 'w' : 'r');
         $indexes = self::$instances[$owner] ?? [];
 
         if (! isset($indexes[$key])) {
-            $indexes[$key] = new self($table, $keyName, $vectorColumn, $fallbackColumn);
+            $indexes[$key] = new self($table, $keyName, $vectorColumn, $fallbackColumn, $numericKeys, $write);
             self::$instances[$owner] = $indexes;
         }
 
@@ -187,6 +207,7 @@ class ClusterIndex
     private function scores(int $bytes, string $binaryVector): array
     {
         $group = $this->groups[$bytes];
+        $vectorBytes = max(4, $bytes); // a group is of whole, non-empty vectors
         $dimension = $bytes >> 2;
 
         if (VectorLiteFfi::supportsBatch()) {
@@ -199,7 +220,7 @@ class ClusterIndex
 
         if (VectorLiteFfi::isAvailable() || $count * $dimension * 16 > self::MAX_UNPACKED_BYTES) {
             // A C dot product per cluster, or too many floats to keep unpacked.
-            foreach (str_split($group['matrix'], $bytes) as $clusterVector) {
+            foreach (str_split($group['matrix'], $vectorBytes) as $clusterVector) {
                 $scores[] = VectorLite::cosineSimilarityBinary($clusterVector, $binaryVector);
             }
 
@@ -208,13 +229,13 @@ class ClusterIndex
 
         if ($group['vectors'] === null) {
             $group['vectors'] = [];
-            foreach (str_split($group['matrix'], $bytes) as $clusterVector) {
-                $group['vectors'][] = array_values(unpack('f*', $clusterVector));
+            foreach (str_split($group['matrix'], $vectorBytes) as $clusterVector) {
+                $group['vectors'][] = array_values(unpack('f*', $clusterVector) ?: []);
             }
             $this->groups[$bytes]['vectors'] = $group['vectors'];
         }
 
-        $vector = array_values(unpack('f*', $binaryVector));
+        $vector = array_values(unpack('f*', $binaryVector) ?: []);
         foreach ($group['vectors'] as $clusterVector) {
             $scores[] = VectorLite::dotProductOfLists($vector, $clusterVector, $dimension);
         }
@@ -227,6 +248,26 @@ class ClusterIndex
      */
     private function refresh(Connection $connection): void
     {
+        if (VectorLite::hasClusterVersions($connection)) {
+            $grammar = $connection->getQueryGrammar();
+            $this->versionQuery ??= 'select '.$grammar->wrap('version').' as vl_version from '
+                .$grammar->wrapTable(VectorLite::CLUSTER_VERSIONS_TABLE).' where '.$grammar->wrap('cluster_table').' = ?';
+
+            try {
+                $version = $connection->selectOne($this->versionQuery, [$this->table], ! $this->write);
+            } catch (QueryException) {
+                // The table is gone: by counting the clusters, then.
+                VectorLite::withoutClusterVersions($connection);
+                $version = false;
+            }
+
+            if ($version !== false) {
+                $this->reload($connection, 'v'.($version->vl_version ?? 0));
+
+                return;
+            }
+        }
+
         $grammar = $connection->getQueryGrammar();
         $key = $grammar->wrap($this->keyName);
         $vector = $grammar->wrap($this->vectorColumn);
@@ -234,40 +275,65 @@ class ClusterIndex
             $vector = 'coalesce('.$vector.', '.$grammar->wrap($this->fallbackColumn).')';
         }
 
-        $state = $connection->table($this->table)
-            ->selectRaw("count(*) as vl_clusters, count({$vector}) as vl_vectors, max({$key}) as vl_newest")
+        // Postgres has no max() of a uuid: keys that aren't integers are compared as text.
+        $newest = $this->numericKeys || $connection->getDriverName() !== 'pgsql' ? $key : "cast({$key} as text)";
+
+        $state = $this->table($connection)
+            ->selectRaw("count(*) as vl_clusters, count({$vector}) as vl_vectors, max({$newest}) as vl_newest")
             ->first();
 
-        $clusters = (int) ($state->vl_clusters ?? 0);
-        $stamp = $clusters.':'.($state->vl_vectors ?? '').':'.($state->vl_newest ?? '');
+        $this->reload($connection, ((int) ($state->vl_clusters ?? 0)).':'.($state->vl_vectors ?? '').':'.($state->vl_newest ?? ''));
+    }
+
+    /**
+     * Reads the clusters again, unless the stamp says they are as they were
+     * (and the copy is not too old).
+     */
+    private function reload(Connection $connection, string $stamp): void
+    {
         if ($stamp === $this->stamp && microtime(true) - $this->readAt < self::MAX_AGE) {
             return;
         }
 
+        $grammar = $connection->getQueryGrammar();
+        $vector = $grammar->wrap($this->vectorColumn);
+        if ($this->fallbackColumn !== null) {
+            $vector = 'coalesce('.$vector.', '.$grammar->wrap($this->fallbackColumn).')';
+        }
+
+        $rows = $this->table($connection)
+            ->orderBy($this->keyName)
+            ->get([$this->keyName, $connection->raw($vector.' as vl_vector')]);
+
         $groups = [];
-        if ($clusters > 0) {
-            $rows = $connection->table($this->table)
-                ->orderBy($this->keyName)
-                ->get([$this->keyName, $connection->raw($vector.' as vl_vector')]);
-
-            foreach ($rows as $row) {
-                $vector = $row->vl_vector;
-                // A vector is whole 4-byte floats; anything else can't be compared.
-                if (! is_string($vector) || $vector === '' || strlen($vector) % 4 !== 0) {
-                    continue;
-                }
-
-                $bytes = strlen($vector);
-                $groups[$bytes]['ids'][] = $row->{$this->keyName};
-                $groups[$bytes]['matrix'] = ($groups[$bytes]['matrix'] ?? '').$vector;
-                $groups[$bytes]['vectors'] = null;
+        foreach ($rows as $row) {
+            $packed = VectorLite::bytes($row->vl_vector);
+            // A vector is whole 4-byte floats; anything else can't be compared.
+            if (! is_string($packed) || $packed === '' || strlen($packed) % 4 !== 0) {
+                continue;
             }
+
+            $bytes = strlen($packed);
+            $groups[$bytes]['ids'][] = $row->{$this->keyName};
+            $groups[$bytes]['matrix'] = ($groups[$bytes]['matrix'] ?? '').$packed;
+            $groups[$bytes]['vectors'] = null;
         }
 
         $this->groups = $groups;
-        $this->clusters = $clusters;
+        $this->clusters = count($rows);
         $this->stamp = $stamp;
         $this->readAt = microtime(true);
+    }
+
+    /**
+     * A query on the cluster table, on the primary when this copy is for
+     * placing rows.
+     */
+    private function table(Connection $connection): Builder
+    {
+        $query = $connection->table($this->table);
+
+        return $this->write ? $query->useWritePdo() : $query;
     }
 
     /**

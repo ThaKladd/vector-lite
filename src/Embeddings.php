@@ -34,6 +34,9 @@ final class Embeddings
 
     protected ?int $timeoutSeconds = null;
 
+    /**
+     * @param  array<int|string, string|\Stringable>  $inputs
+     */
     private function __construct(protected array $inputs)
     {
         $this->cacheEnabled = (bool) config('vector-lite.caching.embeddings.cache', false);

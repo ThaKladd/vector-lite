@@ -21,6 +21,9 @@ use ThaKladd\VectorLite\Support\SqliteFunctions;
 
 class VectorLiteServiceProvider extends PackageServiceProvider
 {
+    /**
+     * @return void
+     */
     public function boot()
     {
         // Implementing the idea from here: https://www.splitbrain.org/blog/2023-08/15-using_sqlite_as_vector_store_in_php
@@ -30,7 +33,7 @@ class VectorLiteServiceProvider extends PackageServiceProvider
 
         // What was read about the clusters inside a transaction that is
         // rolled back may no longer be true.
-        $this->app['events']->listen(TransactionRolledBack::class, static function (TransactionRolledBack $event): void {
+        $this->app->make('events')->listen(TransactionRolledBack::class, static function (TransactionRolledBack $event): void {
             ClusterIndex::reset($event->connection);
         });
 
@@ -41,18 +44,25 @@ class VectorLiteServiceProvider extends PackageServiceProvider
         });
 
         /**
-         * @method Blueprint vectorLiteColumns(string $column, ?int $dimensions = null, bool $fixed = false)
+         * $reduced: whether to add the "_small" columns of the reduced
+         * vectors; null for "use_clustering_dimensions" as it is now. A
+         * migration that says it (the generated ones do) does the same on
+         * its way down, whatever the config is by then.
+         *
+         * @method Blueprint vectorLiteColumns(string $column, ?int $dimensions = null, bool $fixed = false, ?bool $reduced = null)
          */
-        Blueprint::macro('vectorLiteColumns', function (string $column, ?int $dimensions = null, bool $fixed = false) {
+        Blueprint::macro('vectorLiteColumns', function (string $column, ?int $dimensions = null, bool $fixed = false, ?bool $reduced = null) {
             /** @var Blueprint $this */
             // Each dimension is packed as a 4-byte float (see VectorLite::normalToBinary).
             $length = $dimensions ? $dimensions * 4 : null;
             $this->binary($column, $length, $fixed)->nullable();
-            $this->float($column.'_norm')->nullable();
+            // double(), not float(): Laravel 10 makes a float() double(8, 2) on
+            // MySQL, which keeps two decimals of the norm.
+            $this->double($column.'_norm')->nullable();
             $this->string($column.'_hash')->nullable()->index();
-            if (config('vector-lite.use_clustering_dimensions', false)) {
+            if ($reduced ?? config('vector-lite.use_clustering_dimensions', false)) {
                 $this->binary($column.'_small', $length, $fixed)->nullable();
-                $this->float($column.'_small_norm')->nullable();
+                $this->double($column.'_small_norm')->nullable();
                 $this->string($column.'_small_hash')->nullable()->index();
             }
         });
@@ -62,26 +72,26 @@ class VectorLiteServiceProvider extends PackageServiceProvider
          * (`$table->vector('embedding', dimensions: 1536)`), since core's vector()
          * throws on SQLite and can't be overridden by a macro of the same name.
          *
-         * @method Blueprint vectorLite(string $column, ?int $dimensions = null, bool $fixed = false)
+         * @method Blueprint vectorLite(string $column, ?int $dimensions = null, bool $fixed = false, ?bool $reduced = null)
          */
-        Blueprint::macro('vectorLite', function (string $column, ?int $dimensions = null, bool $fixed = false) {
+        Blueprint::macro('vectorLite', function (string $column, ?int $dimensions = null, bool $fixed = false, ?bool $reduced = null) {
             /** @var Blueprint $this */
             $this->string('embed_hash')->nullable();
-            $this->vectorLiteColumns($column, $dimensions, $fixed);
+            $this->vectorLiteColumns($column, $dimensions, $fixed, $reduced);
         });
 
         /**
-         * @method Blueprint vectorLiteCluster(string $column, ?int $dimensions = null, bool $fixed = false)
+         * @method Blueprint vectorLiteCluster(string $column, ?int $dimensions = null, bool $fixed = false, ?bool $reduced = null)
          */
-        Blueprint::macro('vectorLiteCluster', function (string $column, ?int $dimensions = null, bool $fixed = false) {
+        Blueprint::macro('vectorLiteCluster', function (string $column, ?int $dimensions = null, bool $fixed = false, ?bool $reduced = null) {
             /** @var Blueprint $this */
-            $this->vectorLiteColumns($column, $dimensions, $fixed);
+            $this->vectorLiteColumns($column, $dimensions, $fixed, $reduced);
         });
 
         /**
-         * @method Blueprint dropVectorLiteColumns(string $column)
+         * @method Blueprint dropVectorLiteColumns(string $column, ?bool $reduced = null)
          */
-        Blueprint::macro('dropVectorLiteColumns', function (string $column) {
+        Blueprint::macro('dropVectorLiteColumns', function (string $column, ?bool $reduced = null) {
             /** @var Blueprint $this */
             // The "_hash" columns are created with ->index() (see vectorLiteColumns()
             // above) - on SQLite 3.35+, dropping an indexed column via a plain
@@ -92,7 +102,7 @@ class VectorLiteServiceProvider extends PackageServiceProvider
             $this->dropColumn($column.'_norm');
             $this->dropColumn($column.'_hash');
 
-            if (config('vector-lite.use_clustering_dimensions', false)) {
+            if ($reduced ?? config('vector-lite.use_clustering_dimensions', false)) {
                 $this->dropIndex([$column.'_small_hash']);
                 $this->dropColumn($column.'_small');
                 $this->dropColumn($column.'_small_norm');
@@ -101,12 +111,12 @@ class VectorLiteServiceProvider extends PackageServiceProvider
         });
 
         /**
-         * @method Blueprint dropVectorLite(string $column)
+         * @method Blueprint dropVectorLite(string $column, ?bool $reduced = null)
          */
-        Blueprint::macro('dropVectorLite', function (string $column) {
+        Blueprint::macro('dropVectorLite', function (string $column, ?bool $reduced = null) {
             /** @var Blueprint $this */
             $this->dropColumn('embed_hash');
-            $this->dropVectorLiteColumns($column);
+            $this->dropVectorLiteColumns($column, $reduced);
         });
 
         $this->publishes([
@@ -175,7 +185,7 @@ class VectorLiteServiceProvider extends PackageServiceProvider
     private function registerCollectionRerankMacro(): void
     {
         Collection::macro('rerank', function (string|array|\Closure $by, string $query, ?int $limit = null, mixed $provider = null) {
-            /** @var Collection $this */
+            /** @var Collection<int|string, mixed> $this */
             $items = $this->values();
 
             $extract = match (true) {
@@ -203,7 +213,7 @@ class VectorLiteServiceProvider extends PackageServiceProvider
             ->name('vector-lite')
             ->hasConfigFile()
             ->hasViews()
-            ->hasMigration('create_vector_lite_table')
+            ->hasMigration('create_vector_lite_cluster_versions_table')
             ->hasCommand(VectorLiteClusterCommand::class);
     }
 }

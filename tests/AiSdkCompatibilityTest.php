@@ -307,7 +307,7 @@ it('reranks via the ->rerank() macro using an array of fields or a closure extra
 it('exposes a default and a customizable description on SimilaritySearch', function () {
     $tool = SimilaritySearch::usingModel(Document::class, 'embedding');
 
-    expect($tool->description())->toBe('Search for content similar to a given query.');
+    expect($tool->description())->toBe('Search for documents similar to a given query.');
 
     $tool->withDescription('Find related docs.');
     expect($tool->description())->toBe('Find related docs.');
@@ -349,6 +349,11 @@ it('runs a similarity search via a custom `using` closure passed to the construc
     expect($tool('hello')->all())->toBe(['echo: hello']);
 });
 
+it('says how to make a similarity search that was given nothing to search with', function () {
+    expect(fn () => (new SimilaritySearch)('hello'))
+        ->toThrow(LogicException::class, 'SimilaritySearch::usingModel()');
+});
+
 it('takes only a plain name as the alias of selectVectorDistance()', function () {
     $document = new Document(['title' => 'alias']);
     $document->embedding = [1, 0, 0, 0];
@@ -361,4 +366,36 @@ it('takes only a plain name as the alias of selectVectorDistance()', function ()
         expect(fn () => Document::query()->selectVectorDistance('embedding', [1, 0, 0, 0], as: $alias))
             ->toThrow(InvalidArgumentException::class);
     }
+});
+
+it('has the defaults of the AI SDK: a similarity of at least 0.6, most similar first', function () {
+    VectorLiteConfig::reset();
+    config()->set('vector-lite.default_dimensions', 4);
+    $this->fakeEmbeddingVectors(['find' => [1, 0, 0, 0]]);
+
+    // Inserted in an order that is not the order of similarity.
+    foreach (['weaker' => [0.8, 0.6, 0, 0], 'unrelated' => [0, 1, 0, 0], 'same' => [1, 0, 0, 0], 'boundary' => [0.6, 0.8, 0, 0]] as $title => $vector) {
+        $document = new Document(['title' => $title]);
+        $document->embedding = $vector;
+        $document->save();
+    }
+    $query = collect([1, 0, 0, 0]);
+
+    expect(Document::query()->whereVectorSimilarTo('embedding', $query)->pluck('title')->all())->toBe(['same', 'weaker', 'boundary']);
+    expect(Document::query()->whereVectorSimilarTo('embedding', $query, 0.7)->limit(1)->pluck('title')->all())->toBe(['same']);
+    expect(Document::query()->whereVectorSimilarTo('embedding', $query, 0.7, order: false)->orderBy('id')->pluck('title')->all())->toBe(['weaker', 'same']);
+
+    // At most the distance given, as the AI SDK's; and an "or" form.
+    expect(Document::query()->whereVectorDistanceLessThan('embedding', $query, 0.2)->orderBy('id')->pluck('title')->all())->toBe(['weaker', 'same']);
+    expect(Document::query()->where('title', 'unrelated')->orWhereVectorDistanceLessThan('embedding', $query, 0.01)->orderBy('id')->pluck('title')->all())->toBe(['unrelated', 'same']);
+
+    // The distance is called after the column unless named.
+    $row = Document::query()->select('*')->selectVectorDistance('embedding', $query)->where('title', 'same')->first();
+    expect(round($row->embedding_distance, 4))->toBe(0.0);
+
+    // SimilaritySearch: the 15 most similar above 0.6; a query closure may return the query.
+    expect(SimilaritySearch::usingModel(Document::class, 'embedding')('find')->pluck('title')->all())->toBe(['same', 'weaker', 'boundary']);
+    $tool = SimilaritySearch::usingModel(Document::class, 'embedding', query: fn ($builder) => $builder->where('title', '!=', 'same'));
+    expect($tool('find')->pluck('title')->all())->toBe(['weaker', 'boundary']);
+    expect(fn () => SimilaritySearch::usingModel(Document::class, ''))->toThrow(InvalidArgumentException::class);
 });

@@ -24,12 +24,20 @@ use ThaKladd\VectorLite\VectorLite;
  * columns alongside the packed binary value, and - when applied to a
  * VectorModel's configured vector column with clustering-dimension reduction
  * enabled - the `_small` trio too, matching what setVectorAttribute() maintains.
+ *
+ * @implements CastsAttributes<array<int, float>|null, array<int, float|int>|null>
  */
 class AsVector implements CastsAttributes
 {
+    /**
+     * @param  array<string, mixed>  $attributes
+     * @return array<int, float>|null
+     */
     public function get(Model $model, string $key, mixed $value, array $attributes): ?array
     {
-        if ($value === null) {
+        // Postgres hands a bytea column to PHP as a stream.
+        $value = VectorLite::bytes($value);
+        if (! is_string($value)) {
             return null;
         }
 
@@ -38,6 +46,10 @@ class AsVector implements CastsAttributes
         return VectorLite::denormalizeFromBinary($value, $norm);
     }
 
+    /**
+     * @param  array<string, mixed>  $attributes
+     * @return array<string, mixed>
+     */
     public function set(Model $model, string $key, mixed $value, array $attributes): ?array
     {
         $clustered = $model instanceof VectorModel && $key === $model::vectorColumn();
@@ -45,8 +57,9 @@ class AsVector implements CastsAttributes
         if ($value === null) {
             $columns = [$key => null, $key.'_norm' => null, $key.'_hash' => null];
 
-            // The reduced vector goes with the vector it was made from.
-            if ($clustered && isset($attributes[$key.'_small'])) {
+            // The reduced vector goes with the vector it was made from - also
+            // when the model was read without it.
+            if ($clustered && (isset($attributes[$key.'_small']) || VectorLite::mayHaveUnreadColumn($model, $attributes, $key.'_small'))) {
                 $columns += [$key.'_small' => null, $key.'_small_norm' => null, $key.'_small_hash' => null];
             }
 
@@ -67,7 +80,7 @@ class AsVector implements CastsAttributes
         // (or a cast on a plain, non-VectorModel Eloquent model) has no clustering
         // concept to reduce for.
         if ($clustered) {
-            $columns += VectorLite::reducedColumns($key, $binaryVector, $norm, $attributes);
+            $columns += VectorLite::reducedColumns($key, $binaryVector, $norm, $attributes, $model);
         }
 
         return $columns;

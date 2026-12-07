@@ -174,8 +174,8 @@ it('returns the best other row from findBestVectorMatch() on SQLite', function (
 });
 
 it('returns the best matches of a model, best first and without the model', function (string $driver) {
-    if ($driver === 'mysql') {
-        useMySqlConnection();
+    if ($driver !== 'sqlite') {
+        useDriverConnection($driver);
         $this->setUpDatabase();
     }
 
@@ -192,7 +192,7 @@ it('returns the best matches of a model, best first and without the model', func
     expect($similarities)->toBe($sorted);
 
     expect($model->findBestVectorMatch()->id)->toBe($matches->first()->id);
-})->with(['sqlite', 'mysql']);
+})->with(['sqlite', 'mysql', 'pgsql']);
 
 it('relates a model to its cluster and a cluster to its models', function () {
     $this->fillVectorClusterTable(40, 36);

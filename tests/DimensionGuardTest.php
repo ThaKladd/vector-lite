@@ -5,6 +5,7 @@ use ThaKladd\VectorLite\Support\ClusterCache;
 use ThaKladd\VectorLite\Support\VectorLiteConfig;
 use ThaKladd\VectorLite\Support\VectorLiteFfi;
 use ThaKladd\VectorLite\Tests\Helpers\VectorTestHelpers;
+use ThaKladd\VectorLite\Tests\Models\Note;
 use ThaKladd\VectorLite\Tests\Models\Vector;
 use ThaKladd\VectorLite\Tests\Models\VectorCluster;
 use ThaKladd\VectorLite\VectorLite;
@@ -159,4 +160,63 @@ it('re-clusters a row whose vector changed on update instead of leaving it witho
     expect($row->refresh()->vector_cluster_id)->not->toBeNull();
     expect(Vector::query()->whereNull('vector_cluster_id')->count())->toBe(0);
     expect((int) VectorCluster::sum('vector_count'))->toBe(Vector::count());
+});
+
+it('keeps every score within -1 and 1, so a row is as like itself as can be', function (bool $ffi) {
+    useVectorLiteFfi($ffi);
+
+    // Packed as 32-bit floats, [1, 3] normalized is a hair longer than 1 -
+    // its score with itself a hair more than 1 in PHP.
+    [$packed] = VectorLite::normalizeToBinary([1, 3]);
+    [$opposite] = VectorLite::normalizeToBinary([-1, -3]);
+
+    expect(VectorLite::cosineSimilarityBinary($packed, $packed))->toBe(1.0);
+    expect(VectorLite::cosineSimilarityBinaryCache('a', $packed, 'b', $packed))->toBe(1.0);
+    expect(VectorLite::cosineSimilarity(VectorLite::binaryVectorToArray($packed), VectorLite::binaryVectorToArray($packed)))->toBe(1.0);
+    expect(VectorLite::cosineSimilarityBinary($opposite, $packed))->toBe(-1.0);
+
+    // So whereVectorBetween() with its default range finds the row itself.
+    createNoteTables();
+    Note::create(['vector' => [1, 3]]);
+    expect(Note::query()->whereVectorBetween([1, 3])->count())->toBe(1);
+})->with(['with FFI' => true, 'in PHP' => false]);
+
+it('scores bytes that are no whole number of floats as non-matching', function (bool $ffi) {
+    useVectorLiteFfi($ffi);
+
+    expect(VectorLite::cosineSimilarityBinary('abcde', 'abcde'))->toBe(VectorLite::NON_MATCHING_SIMILARITY);
+    expect(VectorLite::cosineSimilarityBinaryCache('a', 'abcde', 'b', 'abcde'))->toBe(VectorLite::NON_MATCHING_SIMILARITY);
+})->with(['with FFI' => true, 'in PHP' => false]);
+
+it('normalizes vectors whose squares would overflow, and refuses values that are no number', function () {
+    [$vector, $norm] = VectorLite::normalize([1e200, 1e200]);
+
+    expect($vector[0])->toEqualWithDelta(M_SQRT1_2, 1e-12);
+    expect($vector[1])->toEqualWithDelta(M_SQRT1_2, 1e-12);
+    expect($norm)->toEqualWithDelta(M_SQRT2 * 1e200, 1e188);
+
+    expect(fn () => VectorLite::normalize([1.0, NAN]))->toThrow(InvalidArgumentException::class);
+    expect(fn () => VectorLite::normalize([1.0, INF]))->toThrow(InvalidArgumentException::class);
+});
+
+it('scores in plain PHP exactly as the sum of the products in their order, for every length', function () {
+    disableVectorLiteFfi();
+
+    // Enough pairs of every length that adding up in another order shows.
+    mt_srand(11);
+    foreach (range(1, 40) as $length) {
+        foreach (range(1, 25) as $pair) {
+            $a = VectorLite::normalizeToBinary($this->createVectorArray($length))[0];
+            $b = VectorLite::normalizeToBinary($this->createVectorArray($length))[0];
+            $expected = VectorLite::dotProductOfLists(array_values(unpack('f*', $a)), array_values(unpack('f*', $b)), $length);
+            $expected = max(-1.0, min(1.0, $expected));
+
+            expect(VectorLite::cosineSimilarityBinary($a, $b))->toBe($expected);
+            // Through the similarity cache too, the first time and once kept.
+            foreach (range(1, 3) as $ignored) {
+                expect(VectorLite::cosineSimilarityBinaryCache("target{$length}-{$pair}", $b, "query{$length}-{$pair}", $a))->toBe($expected);
+            }
+        }
+    }
+    mt_srand();
 });

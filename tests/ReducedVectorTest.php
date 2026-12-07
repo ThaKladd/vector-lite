@@ -3,6 +3,8 @@
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use ThaKladd\VectorLite\Enums\ReduceBy;
+use ThaKladd\VectorLite\Support\VectorLiteFfi;
 use ThaKladd\VectorLite\Tests\Helpers\VectorTestHelpers;
 use ThaKladd\VectorLite\Tests\Models\Document;
 use ThaKladd\VectorLite\Tests\Models\Note;
@@ -59,6 +61,31 @@ it('writes no reduced vector when use_clustering_dimensions is off', function ()
     expect(VectorLite::smallVectorColumn($model))->toBe('');
 });
 
+it('clears an outdated reduced vector also when the model was read without it', function () {
+    createNoteTables();
+    $note = Note::create(['vector' => $this->createVectorArray(36)]);
+    expect(DB::table('notes')->where('id', $note->id)->value('vector_small'))->not->toBeNull();
+
+    // Read with some columns only: the model does not know the row has a reduced vector.
+    $partial = Note::query()->select(['id', 'vector'])->findOrFail($note->id);
+    $partial->vector = $this->createVectorArray(6);
+    $partial->save();
+
+    $row = DB::table('notes')->where('id', $note->id)->first();
+    expect($row->vector_small)->toBeNull();
+    expect($row->vector_small_hash)->toBeNull();
+
+    // Through the cast too - for a new vector and for none.
+    $document = Document::create(['embedding' => $this->createVectorArray(36)]);
+    foreach ([$this->createVectorArray(6), null] as $vector) {
+        DB::table('documents')->where('id', $document->id)->update(['embedding_small' => 'left over']);
+        $partial = Document::query()->select(['id', 'embedding'])->findOrFail($document->id);
+        $partial->embedding = $vector;
+        $partial->save();
+        expect(DB::table('documents')->where('id', $document->id)->value('embedding_small'))->toBeNull();
+    }
+});
+
 it('reduces through the cast the same way as through the vector attribute', function () {
     $vector = $this->createVectorArray(36);
 
@@ -90,7 +117,7 @@ it('clusters vectors that are too short to be reduced by the vectors themselves'
     Schema::create('notes', function (Blueprint $table) {
         $table->id();
         $table->foreignId('note_cluster_id')->nullable()->index()->constrained();
-        $table->float('note_cluster_match')->nullable();
+        $table->double('note_cluster_match')->nullable();
         $table->string('title')->nullable();
         $table->vectorLite('vector');
         $table->softDeletes();
@@ -109,4 +136,27 @@ it('clusters vectors that are too short to be reduced by the vectors themselves'
     $note = Note::query()->firstOrFail();
     expect($note->getBestVectorMatches(3))->toHaveCount(3);
     expect(Note::query()->filterByClosestClusters(1)->searchBestByVector($this->createVectorArray(6), 2))->toHaveCount(2);
+});
+
+it('says what to use instead when "new_embedding" is asked to reduce a vector', function () {
+    config()->set('vector-lite.reduction_method', ReduceBy::NEW_EMBEDDING);
+    $model = new Vector;
+
+    expect(fn () => $model->vector = $this->createVectorArray(36))
+        ->toThrow(LogicException::class, 'Set "reduction_method" to ReduceBy::RPM');
+});
+
+it('projects a vector in one call to the C library, with the same numbers as one call per dimension', function () {
+    enableVectorLiteFfiOrSkip();
+    if (! VectorLiteFfi::supportsBatch()) {
+        $this->markTestSkipped('The FFI library has no batch functions.');
+    }
+
+    $binary = VectorLite::normalizeToBinary($this->createVectorArray(36))[0];
+    $projected = ReduceBy::RPM->reduceBinaryVector($binary, 6);
+
+    $matrix = (new ReflectionMethod(ReduceBy::class, 'projectionMatrix'))->invoke(null, 6, 36);
+    $expected = array_map(fn (string $row) => VectorLiteFfi::dotProduct($row, $binary), $matrix['rows']);
+
+    expect($projected)->toHaveCount(6)->toBe($expected);
 });

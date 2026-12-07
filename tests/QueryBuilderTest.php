@@ -182,3 +182,67 @@ it('does not leave out a row because a model that is not that row has its key', 
     expect(Vector::query()->searchBestByVector($probe, 1)->first()->id)->toBe($row->id);
     expect(Vector::query()->searchBestByVector($row, 1)->first()->id)->not->toBe($row->id);
 });
+
+it('orders and filters by the vector it is given, also when the similarity to another one is selected', function () {
+    $this->fillVectorTable(10, 36);
+    $selected = $this->createVectorArray(36);
+    $other = $this->createVectorArray(36);
+
+    $expected = Vector::query()->selectSimilarity($other)->orderBySimilarity()->pluck('id')->all();
+    $ordered = Vector::query()->selectSimilarity($selected)->orderBySimilarity($other)->pluck('id')->all();
+    expect($ordered)->toBe($expected);
+
+    // Above the median similarity to the other vector.
+    $similarities = Vector::query()->selectSimilarity($other)->get()->pluck('similarity')->sort()->values();
+    $threshold = ($similarities[4] + $similarities[5]) / 2;
+    $filtered = Vector::query()->selectSimilarity($selected)->havingSimilarity($other, '>', $threshold)->pluck('id')->sort()->values()->all();
+    $expectedFiltered = Vector::query()->havingSimilarity($other, '>', $threshold)->pluck('id')->sort()->values()->all();
+    expect($filtered)->toBe($expectedFiltered)->toHaveCount(5);
+
+    // The vector that was selected still uses the column.
+    $sql = Vector::query()->selectSimilarity($selected)->orderBySimilarity($selected)->toSql();
+    expect(substr_count($sql, 'COSIM'))->toBe(1);
+});
+
+it('gives no rows for a limit of 0, like the collection does', function () {
+    $this->fillVectorTable(5, 36);
+    $vector = $this->createVectorArray(36);
+
+    expect(Vector::query()->searchBestByVector($vector, 0))->toHaveCount(0);
+    expect(Vector::all()->searchBestByVector($vector, 0))->toHaveCount(0);
+    expect(Vector::query()->searchBestByVector($vector))->toHaveCount(5);
+});
+
+it('finds the same rows in the same order when it sorts only keys and scores first', function () {
+    mt_srand(31);
+    $this->fillVectorTable(60, 36);
+    mt_srand();
+    $vector = $this->createVectorArray(36);
+
+    $sql = [];
+    DB::listen(function ($query) use (&$sql) {
+        $sql[] = $query->sql;
+    });
+
+    $best = Vector::query()->searchBestByVector($vector, 7);
+    expect(end($sql))->toContain('vl_best');
+
+    // The scores of every row, sorted in PHP.
+    $all = Vector::query()->selectSimilarity($vector)->get()->sortByDesc('similarity')->values();
+    expect($best->pluck('id')->all())->toBe($all->take(7)->pluck('id')->all());
+    expect($best->pluck('similarity')->all())->toBe($all->take(7)->pluck('similarity')->all());
+    expect($best->first()->getAttributes())->toHaveKeys(['id', 'title', 'vector', 'vector_norm', 'similarity']);
+
+    // Ascending, and with a filter, a scope and a model left out.
+    $worst = Vector::query()->where('id', '>', 10)->withoutModels(Vector::query()->findOrFail(20))
+        ->selectSimilarity($vector)->orderBySimilarity(direction: 'asc')->limit(5)->get();
+    expect(end($sql))->toContain('vl_best');
+    $expected = $all->filter(fn ($row) => $row->id > 10 && $row->id !== 20)->sortBy('similarity')->take(5);
+    expect($worst->pluck('id')->all())->toBe($expected->pluck('id')->values()->all());
+
+    // A query that selects more, or has no limit, is left as it is.
+    Vector::query()->selectSimilarity($vector)->addSelect('title')->orderBySimilarity()->limit(3)->get();
+    expect(end($sql))->not->toContain('vl_best');
+    Vector::query()->bestByVector($vector)->get();
+    expect(end($sql))->not->toContain('vl_best');
+});

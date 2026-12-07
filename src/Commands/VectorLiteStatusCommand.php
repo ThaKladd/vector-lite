@@ -3,10 +3,12 @@
 namespace ThaKladd\VectorLite\Commands;
 
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Symfony\Component\Finder\Finder;
 use ThaKladd\VectorLite\Commands\Concerns\ResolvesVectorModels;
 use ThaKladd\VectorLite\Models\VectorModel;
+use ThaKladd\VectorLite\Support\SqliteFunctions;
 use ThaKladd\VectorLite\Support\VectorLiteConfig;
 use ThaKladd\VectorLite\Support\VectorLiteFfi;
 use ThaKladd\VectorLite\VectorLite;
@@ -32,11 +34,15 @@ class VectorLiteStatusCommand extends Command
      */
     private array $advice = [];
 
+    private bool $sqliteInC = false;
+
     public function handle(): int
     {
         $this->advice = [];
+        $this->sqliteInC = false;
 
         $this->reportFfi();
+        $this->reportSqlite();
         $this->reportCache();
 
         $failed = false;
@@ -82,6 +88,38 @@ class VectorLiteStatusCommand extends Command
         $this->advice[] = 'Similarity is computed in PHP, which is several times slower than the FFI library: '.$ffi['reason'].'.';
     }
 
+    /**
+     * COSIM in an SQLite search: the C function of the library, loaded as an
+     * SQLite extension, or the PHP one. Told for the default connection.
+     */
+    private function reportSqlite(): void
+    {
+        $connection = DB::connection();
+        if ($connection->getDriverName() !== 'sqlite') {
+            return;
+        }
+
+        try {
+            $status = SqliteFunctions::status($connection);
+        } catch (Throwable $exception) {
+            $this->line(' COSIM in SQLite searches: unknown - the database did not open: '.$exception->getMessage());
+
+            return;
+        }
+
+        $this->sqliteInC = $status['c'];
+        if ($status['c']) {
+            $this->line(' COSIM in SQLite searches: C, the library loaded as an SQLite extension');
+
+            return;
+        }
+
+        $this->line(' COSIM in SQLite searches: PHP - '.$status['reason']);
+        if (! str_contains((string) $status['reason'], '"vector-lite.sqlite_extension" is off')) {
+            $this->advice[] = 'SQLite calls PHP for COSIM on every row a search compares: '.$status['reason'].'.';
+        }
+    }
+
     private function reportCache(): void
     {
         $config = VectorLiteConfig::getInstance();
@@ -93,6 +131,10 @@ class VectorLiteStatusCommand extends Command
             $this->line(' Not used: with FFI a similarity is computed as fast as it could be looked up.');
 
             return;
+        }
+
+        if ($this->sqliteInC) {
+            $this->line(' Not used by SQLite searches: COSIM is in C there, faster than a lookup.');
         }
 
         if (! $config->useCachedCosim) {
@@ -183,6 +225,14 @@ class VectorLiteStatusCommand extends Command
         if ($statistics['indexed'] === false) {
             $this->line(" The column [{$statistics['foreign_key']}] has no index: a cluster search reads the whole table.");
             $this->advice[] = "[{$prototype->getTable()}.{$statistics['foreign_key']}] has no index. Add one in a migration: \$table->index('{$statistics['foreign_key']}');";
+        }
+
+        if (! VectorLite::hasClusterVersions($connection)) {
+            $this->line(' Every search and save counts the clusters, to know that its copy of them is current.');
+            $advice = 'The database of connection ['.$connection->getName().'] has no ['.VectorLite::CLUSTER_VERSIONS_TABLE.'] table, so every search and save counts the clusters - the more there are, the longer that takes. `php artisan vendor:publish --tag=vector-lite-migrations` and `php artisan migrate` add it (set the migration\'s $connection if that is not the default one).';
+            if (! in_array($advice, $this->advice, true)) {
+                $this->advice[] = $advice;
+            }
         }
     }
 

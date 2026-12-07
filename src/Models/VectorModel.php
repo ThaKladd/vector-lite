@@ -2,9 +2,12 @@
 
 namespace ThaKladd\VectorLite\Models;
 
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Support\Collection;
+use ThaKladd\VectorLite\Casts\AsVector;
 use ThaKladd\VectorLite\Collections\VectorModelCollection;
 use ThaKladd\VectorLite\Contracts\HasVectorType;
 use ThaKladd\VectorLite\Enums\EmbeddingInputType;
@@ -18,14 +21,24 @@ abstract class VectorModel extends Model implements HasVectorType
 {
     use HasVector;
 
+    /**
+     * @var array<string, mixed>
+     */
     protected static array $relationCache = [];
 
     /**
      * Fields or relations to embed into the vector text.
      * Supports dot notation for nested relations.
      * Example: ['title', 'description', 'reviews.title', 'reviews.review']
+     *
+     * @var array<int, string>
      */
     protected $embedFields = [];
+
+    /**
+     * Set while saveOrIgnore() inserts the row, past VectorLiteQueryBuilder.
+     */
+    private bool $bindsPackedOnInsert = false;
 
     protected static function booted(): void
     {
@@ -74,6 +87,106 @@ abstract class VectorModel extends Model implements HasVectorType
         }
 
         return $this->getConnection()->transaction(fn () => parent::delete());
+    }
+
+    /**
+     * Inserts the model's row. On SQLite a clustered model's row goes in
+     * together with its place in a cluster (VectorLite::insertModelRow()).
+     *
+     * @param  Builder<static>  $query
+     * @return bool
+     */
+    protected function performInsert(EloquentBuilder $query)
+    {
+        try {
+            return parent::performInsert($query);
+        } finally {
+            VectorLite::inserted($this);
+        }
+    }
+
+    /**
+     * Laravel 13's saveOrIgnore(): inserts through the base query, so the
+     * packed vectors are bound for writing here (as
+     * VectorLiteQueryBuilder::insert() does for every other insert).
+     *
+     * @param  Builder<static>  $query
+     * @param  array<int, string>|string|null  $uniqueBy
+     * @return bool
+     */
+    protected function performInsertOrIgnore(EloquentBuilder $query, array|string|null $uniqueBy)
+    {
+        $this->bindsPackedOnInsert = true;
+
+        try {
+            return parent::performInsertOrIgnore($query, $uniqueBy);
+        } finally {
+            $this->bindsPackedOnInsert = false;
+            VectorLite::inserted($this);
+        }
+    }
+
+    /**
+     * The attributes the row is inserted with. Asked once per insert, after
+     * the "creating" listeners and right before the INSERT: from here on the
+     * next insert of the model's query is the model's own.
+     *
+     * @return array<string, mixed>
+     */
+    protected function getAttributesForInsert()
+    {
+        $attributes = parent::getAttributesForInsert();
+
+        if ($this->bindsPackedOnInsert) {
+            return VectorLiteQueryBuilder::bindPacked($this, $attributes);
+        }
+
+        VectorLite::inserting($this);
+
+        return $attributes;
+    }
+
+    /**
+     * The columns that hold a packed vector: the vector column and its
+     * reduced ("_small") one, and those of every AsVector cast.
+     *
+     * @internal
+     *
+     * @return list<string>
+     */
+    public function packedVectorColumns(): array
+    {
+        $column = static::vectorColumn();
+        $columns = [$column, $column.'_small'];
+
+        foreach ($this->getCasts() as $attribute => $cast) {
+            if (is_a(explode(':', $cast, 2)[0], AsVector::class, true)) {
+                $columns[] = $attribute;
+                $columns[] = $attribute.'_small';
+            }
+        }
+
+        return $columns;
+    }
+
+    /**
+     * Postgres hands a bytea column to PHP as a stream: a packed vector is
+     * kept as the string it is, like on every other database.
+     *
+     * @param  array<string, mixed>  $attributes
+     * @param  bool  $sync
+     * @return $this
+     */
+    public function setRawAttributes(array $attributes, $sync = false)
+    {
+        $packed = null;
+        foreach ($attributes as $key => $value) {
+            if (is_resource($value) && in_array($key, $packed ??= $this->packedVectorColumns(), true)) {
+                $attributes[$key] = VectorLite::bytes($value);
+            }
+        }
+
+        return parent::setRawAttributes($attributes, $sync);
     }
 
     /**
@@ -198,6 +311,8 @@ abstract class VectorModel extends Model implements HasVectorType
 
     /**
      * Helper to handle Model/Collection recursion
+     *
+     * @param  mixed  $value
      */
     protected function resolveEmbedPathFromValue(
         string $tag,
@@ -257,6 +372,8 @@ abstract class VectorModel extends Model implements HasVectorType
 
     /**
      * The fields/relations/methods this model's embedding text is built from.
+     *
+     * @return array<int, string>
      */
     public function getEmbedFields(): array
     {
@@ -267,6 +384,8 @@ abstract class VectorModel extends Model implements HasVectorType
      * Creates a document embedding from the model's embedding text (or $text).
      * Returns null, without calling out, when there is no text or no
      * embedding provider is configured (OpenAI without an API key).
+     *
+     * @return array<int, float>|null
      *
      * @throws EmbeddingException when the provider fails or returns an invalid vector
      */
@@ -328,6 +447,8 @@ abstract class VectorModel extends Model implements HasVectorType
 
     /**
      * Sets the vector and its embed_hash together.
+     *
+     * @param  array<int, float|int>  $embedding
      */
     public function fillEmbedding(array $embedding, ?string $hash = null): static
     {
@@ -337,6 +458,9 @@ abstract class VectorModel extends Model implements HasVectorType
         return $this;
     }
 
+    /**
+     * @return array<int, float>|null
+     */
     protected function embedText(EmbeddingService $service, string $text): ?array
     {
         if ($text === '' || ! $service->isConfigured()) {

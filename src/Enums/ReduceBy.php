@@ -2,6 +2,10 @@
 
 namespace ThaKladd\VectorLite\Enums;
 
+use LogicException;
+use Random\Engine\Mt19937;
+use Random\IntervalBoundary;
+use Random\Randomizer;
 use ThaKladd\VectorLite\Services\EmbeddingService;
 use ThaKladd\VectorLite\Support\VectorLiteFfi;
 use ThaKladd\VectorLite\VectorLite;
@@ -9,7 +13,13 @@ use ThaKladd\VectorLite\VectorLite;
 enum ReduceBy: string
 {
     case RPM = 'rpm'; // Random Projection Method
-    case NEW_EMBEDDING = 'new_embedding'; // Create a new embedding with specified dimensions
+    /**
+     * A second, smaller embedding of the text. Not usable for clustering
+     * (use RPM or CHUNKED_AGGREGATION): a model's vector is reduced where
+     * only the vector is known, not the text it was made from. Kept for
+     * callers of reduceVector() with text.
+     */
+    case NEW_EMBEDDING = 'new_embedding';
     case CHUNKED_AGGREGATION = 'chunked_aggregation'; // Aggregate chunks of the vector into a new one
 
     /**
@@ -17,21 +27,44 @@ enum ReduceBy: string
      */
     private const MATRIX_CACHE_MAGIC = 'VLRP';
 
+    /**
+     * @param  array<int, float|int>|string  $vectorData  a vector, or (only for NEW_EMBEDDING) the text to embed
+     * @return array<int, float>
+     */
     public function reduceVector(array|string $vectorData, ?int $toDimensions = null): array
     {
-        $toDimensions = $toDimensions ?? config('vector-lite.clustering_dimensions');
+        $toDimensions = $toDimensions ?? (int) config('vector-lite.clustering_dimensions');
 
         return match ($this) {
-            self::RPM => $this->reduceByRandomProjection($vectorData, $toDimensions),
-            self::CHUNKED_AGGREGATION => $this->reduceByChunkedAggregation($vectorData, $toDimensions),
-            self::NEW_EMBEDDING => $this->createNewEmbedding($vectorData, $toDimensions),
+            self::RPM => $this->reduceByRandomProjection(self::vectorArgument($vectorData), $toDimensions),
+            self::CHUNKED_AGGREGATION => $this->reduceByChunkedAggregation(self::vectorArgument($vectorData), $toDimensions),
+            self::NEW_EMBEDDING => is_string($vectorData)
+                ? $this->createNewEmbedding($vectorData, $toDimensions)
+                : throw new LogicException('The "new_embedding" reduction method embeds text, and a vector is reduced where only the vector is known. Set "reduction_method" to ReduceBy::RPM (the default) or ReduceBy::CHUNKED_AGGREGATION, or turn "use_clustering_dimensions" off.'),
         };
+    }
+
+    /**
+     * RPM and CHUNKED_AGGREGATION reduce a list of floats; only NEW_EMBEDDING takes text.
+     *
+     * @param  array<int, float|int>|string  $vectorData
+     * @return array<int, float|int>
+     */
+    private static function vectorArgument(array|string $vectorData): array
+    {
+        if (is_string($vectorData)) {
+            throw new \InvalidArgumentException('VectorLite: only ReduceBy::NEW_EMBEDDING reduces text. Pass the vector as an array of floats, or a packed vector to reduceBinaryVector().');
+        }
+
+        return $vectorData;
     }
 
     /**
      * Reduces a packed vector, as stored in a vector column - the same
      * result as reduceVector() on its floats, without unpacking it first
      * where that can be avoided (the random projection, with FFI).
+     *
+     * @return array<int, float>
      */
     public function reduceBinaryVector(string $binaryVector, ?int $toDimensions = null): array
     {
@@ -44,6 +77,10 @@ enum ReduceBy: string
         return $this->reduceVector(VectorLite::binaryVectorToArray($binaryVector), $toDimensions);
     }
 
+    /**
+     * @param  array<int, float|int>  $vector
+     * @return array<int, float>
+     */
     private function reduceByRandomProjection(array $vector, int $toDimensions): array
     {
         if (! array_is_list($vector)) {
@@ -66,6 +103,8 @@ enum ReduceBy: string
     /**
      * Random projection of a packed vector: one dot product per output
      * dimension, in C when FFI is available.
+     *
+     * @return array<int, float>
      */
     private function projectBinary(string $binaryVector, int $toDimensions): array
     {
@@ -74,6 +113,16 @@ enum ReduceBy: string
 
         if ($library === null) {
             return $this->reduceByRandomProjection(VectorLite::binaryVectorToArray($binaryVector), $toDimensions);
+        }
+
+        if (VectorLiteFfi::supportsBatch() && $vectorDimensions > 0) {
+            // Every row of the matrix against the vector, in one call: the
+            // same dot products as one dot_product() call per row.
+            static $matrices = [];
+            $matrix = self::projectionMatrix($toDimensions, $vectorDimensions);
+            $matrices[$matrix['path']] ??= implode('', $matrix['rows']);
+
+            return VectorLiteFfi::nearest($matrices[$matrix['path']], $binaryVector, $vectorDimensions)[1];
         }
 
         $reducedVector = [];
@@ -85,6 +134,10 @@ enum ReduceBy: string
         return $reducedVector;
     }
 
+    /**
+     * @param  array<int, float|int>  $vector
+     * @return array<int, float>
+     */
     private function reduceByChunkedAggregation(array $vector, int $toDimensions): array
     {
         $vectorDimensions = count($vector);
@@ -102,6 +155,8 @@ enum ReduceBy: string
     /**
      * A second, smaller embedding of the same document text, through the same
      * configured endpoint (and document prefix) as the full vector.
+     *
+     * @return array<int, float>
      */
     private function createNewEmbedding(string $input, int $toDimensions): array
     {
@@ -122,7 +177,7 @@ enum ReduceBy: string
         $matrix = self::projectionMatrix($outputDim, $inputDim);
 
         return $weights[$matrix['path']] ??= array_map(
-            static fn (string $row): array => array_values(unpack('f*', $row)),
+            static fn (string $row): array => array_values(unpack('f*', $row) ?: []),
             $matrix['rows']
         );
     }
@@ -187,7 +242,7 @@ enum ReduceBy: string
      */
     private static function loadOrCreateMatrix(string $filePath, string $cachePath, int $outputDim, int $inputDim): array
     {
-        $rowBytes = $inputDim * 4;
+        $rowBytes = max(1, $inputDim * 4);
 
         if (is_file($filePath)) {
             // Made by another process while this one waited for the lock?
@@ -205,12 +260,18 @@ enum ReduceBy: string
             }
         }
 
+        // Uniform in [-1, 1], from a generator of its own seeded by the
+        // sizes: the same matrix, to the bit, on every machine and after
+        // every deploy - servers or containers that each keep a storage
+        // folder of their own project alike - and the app's own mt_rand()
+        // sequence is left as it was. (Rows made orthonormal measured no
+        // better: how lucky the draw is matters more than its kind.)
+        $random = new Randomizer(new Mt19937(crc32("vector-lite:rpm:{$inputDim}:{$outputDim}")));
         $matrix = [];
         for ($i = 0; $i < $outputDim; $i++) {
             $row = [];
             for ($j = 0; $j < $inputDim; $j++) {
-                // Uniformly sampled from [-1, 1]
-                $row[] = mt_rand() / mt_getrandmax() * 2 - 1;
+                $row[] = $random->getFloat(-1.0, 1.0, IntervalBoundary::ClosedClosed);
             }
             $matrix[] = $row;
         }
@@ -283,7 +344,7 @@ enum ReduceBy: string
             return null;
         }
 
-        return str_split($packed, $inputDim * 4);
+        return str_split($packed, max(1, $inputDim * 4));
     }
 
     private static function writeMatrixCache(string $cachePath, string $filePath, int $outputDim, int $inputDim, string $packed): void

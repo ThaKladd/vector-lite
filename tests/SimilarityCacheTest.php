@@ -10,9 +10,12 @@ use ThaKladd\VectorLite\VectorLite;
 
 uses(VectorTestHelpers::class);
 
-// The similarity cache is only used when similarity is computed in PHP.
+// The similarity cache is only used when similarity is computed in PHP:
+// no FFI, and COSIM_CACHE in SQL, not the C COSIM of the library.
 beforeEach(function () {
     disableVectorLiteFfi();
+    useSqliteExtension(false);
+    $this->setUpDatabase();
     config()->set('vector-lite.use_cached_cosim', true);
 });
 

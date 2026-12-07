@@ -9,6 +9,7 @@ use ThaKladd\VectorLite\Exceptions\EmbeddingException;
 use ThaKladd\VectorLite\Models\VectorModel;
 use ThaKladd\VectorLite\Services\EmbeddingService;
 use ThaKladd\VectorLite\VectorLite;
+use Throwable;
 
 /**
  * Re-embeds a model's rows with the currently configured embedding endpoint,
@@ -65,13 +66,13 @@ class VectorLiteReembedCommand extends Command
 
         $this->info("Embedding {$modelClass} with [{$config->model}], {$config->dimensions} dimensions, via {$config->endpoint()}");
 
-        $stats = ['re-embedded' => 0, 'up to date' => 0, 'no embedding text' => 0];
+        $stats = ['re-embedded' => 0, 'up to date' => 0, 'no embedding text' => 0, 'changed meanwhile' => 0];
         $bar = $this->output->createProgressBar($modelClass::query()->count());
         $bar->start();
 
         try {
             $modelClass::query()->chunkById($chunkSize, function ($models) use (
-                $service, $config, $onlyStale, $keepClusters, $clustering, $hashColumn, $bar, &$stats
+                $modelClass, $service, $config, $onlyStale, $keepClusters, $clustering, $hashColumn, $bar, &$stats
             ) {
                 $pending = [];
                 foreach ($models as $model) {
@@ -100,9 +101,23 @@ class VectorLiteReembedCommand extends Command
                         EmbeddingInputType::Document
                     );
 
+                    // The rows as they are now: one that was saved while its
+                    // embedding was made may have another text - that save
+                    // embedded it - and one may have been deleted.
+                    $current = $modelClass::query()
+                        ->whereKey(array_map(fn (array $item) => $item['model']->getKey(), $pending))
+                        ->get()
+                        ->keyBy(fn (VectorModel $model) => (string) $model->getKey());
+
                     foreach ($pending as $position => $item) {
-                        /** @var VectorModel $model */
-                        $model = $item['model'];
+                        /** @var VectorModel|null $model */
+                        $model = $current[(string) $item['model']->getKey()] ?? null;
+                        if ($model === null || $model->getEmbeddingText() !== $item['text']) {
+                            $stats['changed meanwhile']++;
+
+                            continue;
+                        }
+
                         $model->fillEmbedding($rows[$position]['embedding'], $item['hash']);
                         $model->timestamps = false;
                         $model->saveQuietly();
@@ -131,8 +146,24 @@ class VectorLiteReembedCommand extends Command
         $this->newLine(2);
         $this->table(['Rows', 'Count'], collect($stats)->map(fn ($count, $label) => [$label, $count])->values()->all());
 
-        if ($clustering !== null && ! $keepClusters && $stats['re-embedded'] > 0) {
+        if ($clustering === null || $keepClusters) {
+            return self::SUCCESS;
+        }
+
+        if ($stats['re-embedded'] === 0) {
+            $this->line('Nothing was re-embedded, so the clusters were left as they are. If an earlier run stopped before its clusters were rebuilt: php artisan vector-lite:recluster "'.$modelClass.'"');
+
+            return self::SUCCESS;
+        }
+
+        try {
             $this->rebuildClusters($prototype, $clustering);
+        } catch (Throwable $exception) {
+            $this->newLine();
+            $this->error($exception->getMessage());
+            $this->line('The rows are re-embedded, but their clusters were not rebuilt - they still hold vectors of the old embeddings. Once that is fixed: php artisan vector-lite:recluster "'.$modelClass.'"');
+
+            return self::FAILURE;
         }
 
         return self::SUCCESS;

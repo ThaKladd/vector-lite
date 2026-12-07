@@ -145,11 +145,12 @@ class EmbeddingService
             throw EmbeddingException::invalidResponse($config, 'it holds '.count($data).' embeddings for '.count($texts).' inputs.');
         }
 
-        $data = $this->inInputOrder(array_values($data));
+        $data = $this->inInputOrder($config, array_values($data));
 
         foreach ($data as $position => $row) {
             $embedding = is_array($row) ? ($row['embedding'] ?? null) : null;
-            if (! is_array($embedding) || $embedding === []) {
+            // A list: a JSON object ({"x": 1}) has keys of its own.
+            if (! is_array($embedding) || $embedding === [] || ! array_is_list($embedding)) {
                 throw EmbeddingException::invalidResponse($config, "embedding #{$position} is missing or not a list of floats.");
             }
 
@@ -183,17 +184,30 @@ class EmbeddingService
     }
 
     /**
-     * OpenAI-style responses carry an "index" per row; honour it when it's a
-     * clean 0..n-1 permutation, otherwise trust the order received.
+     * OpenAI-style responses carry an "index" per row, which says which
+     * input it is the embedding of. Without any, the rows are taken in the
+     * order received. With them, they have to name every input once: a
+     * response that names one twice (or misses one) can't be matched to
+     * the inputs, and a vector stored with the wrong text would look up to
+     * date for good.
+     *
+     * @param  list<mixed>  $data
+     * @return list<mixed>
+     *
+     * @throws EmbeddingException
      */
-    private function inInputOrder(array $data): array
+    private function inInputOrder(EmbeddingConfig $config, array $data): array
     {
         $indexes = array_map(fn ($row) => is_array($row) ? ($row['index'] ?? null) : null, $data);
+
+        if (array_filter($indexes, fn ($index) => $index !== null) === []) {
+            return $data;
+        }
+
         $sorted = $indexes;
         sort($sorted);
-
         if ($sorted !== range(0, count($data) - 1)) {
-            return $data;
+            throw EmbeddingException::invalidResponse($config, 'its "index" values do not name every input once.');
         }
 
         usort($data, fn ($a, $b) => $a['index'] <=> $b['index']);

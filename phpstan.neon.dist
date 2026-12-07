@@ -2,7 +2,7 @@ includes:
     - phpstan-baseline.neon
 
 parameters:
-    level: 5
+    level: 8
     paths:
         - src
         - config
@@ -10,6 +10,8 @@ parameters:
     tmpDir: build/phpstan
     checkOctaneCompatibility: true
     checkModelProperties: true
+    # As in phpstan-ci.neon.dist: with the Blueprint stub, the macro calls below may resolve.
+    reportUnmatchedIgnoredErrors: false
     stubFiles:
         - %currentWorkingDirectory%/phpstan/Blueprint.php
     ignoreErrors:
@@ -19,3 +21,11 @@ parameters:
           path: src/VectorLiteServiceProvider.php
         - message: '#Call to an undefined method Illuminate\\Database\\Schema\\Blueprint::dropVectorLiteColumns\(\)#'
           path: src/VectorLiteServiceProvider.php
+        # Laravel types raw SQL as literal-string. vector-lite builds it from
+        # identifiers that went through the grammar's wrap(), operators and
+        # directions that SqlValidator checked, and SQL functions of its own;
+        # every value is bound.
+        - identifier: argument.type
+          message: '#expects (\S+\|)?literal-string, \S+ given#'
+        - identifier: argument.type
+          message: '#expects TValue of float\|int\|literal-string, \S+ given#'

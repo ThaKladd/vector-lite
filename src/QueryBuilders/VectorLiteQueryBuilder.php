@@ -2,9 +2,13 @@
 
 namespace ThaKladd\VectorLite\QueryBuilders;
 
+use Illuminate\Contracts\Database\Query\Expression as ExpressionContract;
+use Illuminate\Contracts\Support\Arrayable;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Query\Builder as QueryBuilder;
+use Illuminate\Database\Query\Expression;
 use InvalidArgumentException;
 use ThaKladd\VectorLite\Collections\VectorModelCollection;
 use ThaKladd\VectorLite\Enums\EmbeddingInputType;
@@ -30,10 +34,25 @@ class VectorLiteQueryBuilder extends Builder
 
     /**
      * @deprecated Whether a column exists is remembered per database - see VectorLite::hasColumn().
+     *
+     * @var array<string, bool>
      */
     protected static array $hashColumnExistsCache = [];
 
     protected bool $similarityColumnSelected = false;
+
+    /**
+     * The packed vector the similarity column was selected for.
+     */
+    private ?string $selectedSimilarityVector = null;
+
+    /**
+     * The select column that selectSimilarityTo() added ("table.*, score
+     * as alias"), and its score part on its own.
+     */
+    private ?ExpressionContract $similarityColumn = null;
+
+    private ?string $similaritySelect = null;
 
     protected bool $deferClusterFilter = false;
 
@@ -51,6 +70,115 @@ class VectorLiteQueryBuilder extends Builder
         $this->clusterLimit = $limit;
 
         return $this;
+    }
+
+    /**
+     * Inserts rows; packed vectors are bound the way the database takes
+     * them (as binary on Postgres).
+     *
+     * @param  array<mixed>  $values
+     * @return bool
+     */
+    public function insert(array $values)
+    {
+        return VectorLite::insertModelRow($this->getModel(), $values, false, fn (array $values) => $this->toBase()->insert($this->packedForWrite($values)));
+    }
+
+    /**
+     * @param  string|null  $sequence
+     * @param  array<string, mixed>  $values
+     * @return int
+     */
+    public function insertGetId(array $values, $sequence = null)
+    {
+        return VectorLite::insertModelRow($this->getModel(), $values, true, fn (array $values) => $this->toBase()->insertGetId($this->packedForWrite($values), $sequence));
+    }
+
+    /**
+     * @param  array<mixed>  $values
+     * @return int
+     */
+    public function insertOrIgnore(array $values)
+    {
+        return $this->toBase()->insertOrIgnore($this->packedForWrite($values));
+    }
+
+    /**
+     * @return int
+     */
+    public function update(array $values)
+    {
+        return parent::update($this->packedForWrite($values));
+    }
+
+    /**
+     * @param  array<int, string>|string  $uniqueBy
+     * @param  array<int|string, mixed>|null  $update
+     * @param  array<mixed>  $values
+     * @return int
+     */
+    public function upsert(array $values, $uniqueBy, $update = null)
+    {
+        return parent::upsert($this->packedForWrite($values), $uniqueBy, $update);
+    }
+
+    /**
+     * Values to write (one row, or a list of rows), with the packed vectors
+     * among them bound as binary on Postgres and SQLite (see
+     * VectorLite::binding()).
+     *
+     * @param  array<mixed>  $values
+     * @return array<mixed>
+     */
+    private function packedForWrite(array $values): array
+    {
+        $connection = $this->getQuery()->getConnection();
+
+        return $connection instanceof Connection ? self::bindPackedOn($connection, $this->getModel(), $values) : $values;
+    }
+
+    /**
+     * A model's attributes to insert, with the packed vectors among them
+     * bound as binary - for an insert that doesn't go through this builder.
+     *
+     * @internal
+     *
+     * @param  array<string, mixed>  $attributes
+     * @return array<string, mixed>
+     */
+    public static function bindPacked(VectorModel $model, array $attributes): array
+    {
+        /** @var array<string, mixed> */
+        return self::bindPackedOn($model->getConnection(), $model, $attributes);
+    }
+
+    /**
+     * @param  array<mixed>  $values
+     * @return array<mixed>
+     */
+    private static function bindPackedOn(Connection $connection, Model $model, array $values): array
+    {
+        if ($values === [] || ! in_array($connection->getDriverName(), ['pgsql', 'sqlite'], true)) {
+            return $values;
+        }
+
+        $columns = $model instanceof VectorModel ? $model->packedVectorColumns() : [];
+
+        $bind = static function (array $row) use ($columns, $connection): array {
+            foreach ($columns as $column) {
+                if (isset($row[$column])) {
+                    $row[$column] = VectorLite::binding($connection, $row[$column]);
+                }
+            }
+
+            return $row;
+        };
+
+        if (array_is_list($values) && is_array($values[0])) {
+            return array_map($bind, $values);
+        }
+
+        return $bind($values);
     }
 
     /**
@@ -82,6 +210,8 @@ class VectorLiteQueryBuilder extends Builder
      * $excludeInputModel is set - if it is a row of the table that is
      * queried. A model searching the clusters of its own table never
      * excludes a cluster that happens to have the same id.
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      */
     private function binaryVector(array|string|VectorModel $vector, bool $excludeInputModel = true): string
     {
@@ -123,6 +253,9 @@ class VectorLiteQueryBuilder extends Builder
 
     /**
      * Resolves the vector as array and excludes if object and setting set
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
+     * @return array<int, float>
      */
     protected function resolveVector(array|string|VectorModel $vector, bool $excludeInputModel = true): array
     {
@@ -132,6 +265,8 @@ class VectorLiteQueryBuilder extends Builder
     /**
      * Whether COSIM_CACHE is used (when similarity is computed in PHP and
      * the vector column has a "_hash" column). A subclass can override it.
+     *
+     * @return bool
      */
     protected function useCachedCosim()
     {
@@ -142,6 +277,8 @@ class VectorLiteQueryBuilder extends Builder
      * Get the binary version of the vector from multiple inputs
      *
      * @deprecated No method of this builder calls it anymore: every vector goes through binaryVector().
+     *
+     * @param  array<int, float|int>  $vectorArray
      */
     protected function preparedBinaryVector(array $vectorArray): string
     {
@@ -255,6 +392,8 @@ class VectorLiteQueryBuilder extends Builder
      * Select vector with similarity alias
      *
      * @deprecated No method of this builder calls it anymore: see selectSimilarity().
+     *
+     * @param  array<int, float|int>  $resolvedVector
      */
     protected function selectWithSimilarity(array $resolvedVector): void
     {
@@ -269,8 +408,90 @@ class VectorLiteQueryBuilder extends Builder
         $model = $this->resolveModel();
         $columns = $this->getGrammar()->wrap($model->getTable().'.*');
 
-        $this->selectRaw("{$columns}, {$this->cosim($binaryVector)} as {$this->alias($model::similarityAlias())}", [$binaryVector]);
+        $similarity = "{$this->cosim($binaryVector)} as {$this->alias($model::similarityAlias())}";
+        $this->selectRaw("{$columns}, {$similarity}", [$binaryVector]);
         $this->similarityColumnSelected = true;
+        $this->selectedSimilarityVector = $binaryVector;
+        $columns = $this->getQuery()->columns ?? [];
+        $column = end($columns);
+        $this->similarityColumn = $column instanceof Expression ? $column : null;
+        $this->similaritySelect = $similarity;
+    }
+
+    /**
+     * A search for the best few rows (bestByVector() with a limit, and so
+     * findBestByVector() and searchBestByVector()) sorts the key and the
+     * score of every candidate, and reads only the rows that made it: on
+     * SQLite, sorting the whole rows - vectors and all - takes longer than
+     * computing the scores. Same rows, same order.
+     *
+     * @param  array<int, string|ExpressionContract>|string  $columns
+     * @return array<int, Model>
+     */
+    public function getModels($columns = ['*'])
+    {
+        $query = $this->getQuery();
+        $direction = $this->sortsByScoreOnly($query, $columns);
+        if ($direction === null) {
+            return parent::getModels($columns);
+        }
+
+        $model = $this->resolveModel();
+        $table = $model->getTable();
+        $key = $model->getKeyName();
+        $alias = $model::similarityAlias();
+
+        $best = clone $query;
+        $best->columns = [new Expression($query->getGrammar()->wrap($table.'.'.$key).', '.$this->similaritySelect)];
+
+        $rows = $query->newQuery()
+            ->fromSub($best, 'vl_best')
+            ->join($table, $table.'.'.$key, '=', 'vl_best.'.$key)
+            ->select([$table.'.*', 'vl_best.'.$alias])
+            ->orderBy('vl_best.'.$alias, $direction);
+        if ($query->useWritePdo) {
+            $rows->useWritePdo();
+        }
+
+        /** @var array<int, Model> $models hydrate() keeps the rows' order and gives a list */
+        $models = $model->hydrate($rows->get()->all())->all();
+
+        return $models;
+    }
+
+    /**
+     * The direction of the sort when the query is the plain search that
+     * getModels() can split in two - the model's rows and their score, the
+     * best few by score - and null when it is anything else.
+     *
+     * @param  array<int, string|ExpressionContract>|string  $columns
+     * @return 'asc'|'desc'|null
+     */
+    private function sortsByScoreOnly(QueryBuilder $query, array|string $columns): ?string
+    {
+        if (
+            $this->similarityColumn === null
+            || $this->similaritySelect === null
+            || $columns !== ['*']
+            || $query->limit === null
+            || $query->columns !== [$this->similarityColumn]
+            || $query->from !== $this->getModel()->getTable()
+            || count($query->orders ?? []) !== 1
+            || ! empty($query->joins) || ! empty($query->groups) || ! empty($query->havings) || ! empty($query->unions)
+            || $query->distinct !== false
+            || $query->lock !== null
+            || ! $query->getConnection() instanceof Connection
+            || $query->getConnection()->getDriverName() !== 'sqlite'
+        ) {
+            return null;
+        }
+
+        $order = $query->orders[0];
+        if (($order['column'] ?? null) !== $this->resolveModel()::similarityAlias() || ! in_array($order['direction'] ?? null, ['asc', 'desc'], true)) {
+            return null;
+        }
+
+        return $order['direction'];
     }
 
     /**
@@ -279,6 +500,8 @@ class VectorLiteQueryBuilder extends Builder
      * that is the same vector that is passed here
      *
      * @deprecated No method of this builder calls it anymore, so overriding it changes nothing; useCachedCosim() still decides between COSIM and COSIM_CACHE.
+     *
+     * @param  array<int, float|int>  $resolvedVector
      */
     protected function getCosimMethod(array $resolvedVector, ?string $column = null): string
     {
@@ -302,11 +525,21 @@ class VectorLiteQueryBuilder extends Builder
         $vectorColumn = $grammar->wrap($model->getTable().'.'.$columnName);
 
         // The functions belong to a connection: this one may not have been asked for them yet.
-        SqliteFunctions::hook($this->getQuery()->getConnection());
+        $connection = $this->getQuery()->getConnection();
+        SqliteFunctions::hook($connection);
+
+        // In a UTF-16 database PHP is handed the arguments of a function as
+        // text, converted: there both vectors go to it as hex digits - the
+        // one searched for as a literal (nothing but hex digits), so the "?"
+        // the caller binds it to goes unused.
+        if ($connection instanceof Connection && VectorLite::storesTextAsUtf16($connection)) {
+            return "COSIM_HEX(hex({$vectorColumn}), coalesce('".bin2hex($binaryVector)."', ?))";
+        }
 
         if (
             $this->useCachedCosim()
             && ! VectorLiteFfi::isAvailable()
+            && ! SqliteFunctions::computesInC($connection)
             && $this->hasVectorHashColumn($model, $columnName.'_hash')
         ) {
             $hashColumn = $grammar->wrap($model->getTable().'.'.$columnName.'_hash');
@@ -335,9 +568,16 @@ class VectorLiteQueryBuilder extends Builder
      * vector, a string here is treated as natural-language text to embed —
      * matching Laravel's AI SDK whereVectorSimilarTo() semantics. It's
      * embedded as a search query (vector-lite.embeddings.query_prefix).
+     *
+     * @param  array<int, float|int>|string|Arrayable<int, float|int>  $embedding
+     * @return array<int, float|int>
      */
-    protected function resolveEmbeddingInput(array|string $embedding): array
+    protected function resolveEmbeddingInput(array|string|Arrayable $embedding): array
     {
+        if ($embedding instanceof Arrayable) {
+            return array_values($embedding->toArray());
+        }
+
         if (is_array($embedding)) {
             return $embedding;
         }
@@ -350,8 +590,10 @@ class VectorLiteQueryBuilder extends Builder
      * given column with. The column is compared as it is: only when it is
      * the column a cluster model's rows are matched by is the input brought
      * to the clustering dimensions.
+     *
+     * @param  array<int, float|int>|string|Arrayable<int, float|int>  $embedding
      */
-    private function embeddingBinaryVector(string $column, array|string $embedding): string
+    private function embeddingBinaryVector(string $column, array|string|Arrayable $embedding): string
     {
         $model = $this->resolveModel();
         $binaryVector = VectorLite::normalizeToBinary($this->resolveEmbeddingInput($embedding))[0];
@@ -446,6 +688,9 @@ class VectorLiteQueryBuilder extends Builder
      * But, There is need for
      * 1. Get best cluster for the vector
      * 2. Get the best cluster for the vector on the model -> but the not static
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
+     * @return VectorModelCollection<VectorModel>
      */
     public function getBestClustersByVector(array|string|VectorModel $vector, int $amount = 1, bool $excludeInputModel = true): VectorModelCollection
     {
@@ -454,6 +699,8 @@ class VectorLiteQueryBuilder extends Builder
 
     /**
      * Find the  best clusters based on a vector.
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      */
     public function findBestClustersByVector(array|string|VectorModel $vector): ?VectorModel
     {
@@ -465,6 +712,8 @@ class VectorLiteQueryBuilder extends Builder
 
     /**
      * Add a select clause that computes cosine similarity.
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      */
     public function selectSimilarity(array|string|VectorModel $vector, bool $excludeInputModel = true): static
     {
@@ -478,6 +727,8 @@ class VectorLiteQueryBuilder extends Builder
     /**
      * Scope the query to order by cosine similarity to the given vector,
      * optionally limiting to the top N best matches.
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      */
     public function bestByVector(array|string|VectorModel $vector, ?int $limit = null, bool $excludeInputModel = true): static
     {
@@ -492,8 +743,9 @@ class VectorLiteQueryBuilder extends Builder
             $this->withoutModels($model);
         }
 
-        if ($limit) {
-            $this->limit($limit);
+        // 0 rows asked for is 0 rows, as from the collection's searchBestByVector().
+        if ($limit !== null) {
+            $this->limit(max(0, $limit));
         }
 
         return $this;
@@ -501,6 +753,8 @@ class VectorLiteQueryBuilder extends Builder
 
     /**
      * Find the best match based on cosine similarity.
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      */
     public function findBestByVector(array|string|VectorModel $vector, bool $excludeInputModel = true): ?VectorModel
     {
@@ -513,15 +767,21 @@ class VectorLiteQueryBuilder extends Builder
     /**
      * Search for the best matches based on cosine similarity.
      *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      * @return VectorModelCollection<VectorModel>
      */
     public function searchBestByVector(array|string|VectorModel $vector, ?int $limit = null, bool $excludeInputModel = true): VectorModelCollection
     {
-        return $this->bestByVector($vector, $limit, $excludeInputModel)->get();
+        /** @var VectorModelCollection<VectorModel> $models a VectorModel's newCollection() makes one */
+        $models = $this->bestByVector($vector, $limit, $excludeInputModel)->get();
+
+        return $models;
     }
 
     /**
      * Add a where clause based on cosine similarity.
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      */
     public function whereVector(array|string|VectorModel $vector, string $operator = '>', float $threshold = 0.0): static
     {
@@ -535,6 +795,8 @@ class VectorLiteQueryBuilder extends Builder
 
     /**
      * Add a where clause based on cosine similarity where the vector is between two values.
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      */
     public function whereVectorBetween(array|string|VectorModel $vector, float $min = 0.0, float $max = 1.0): static
     {
@@ -547,27 +809,38 @@ class VectorLiteQueryBuilder extends Builder
 
     /**
      * Filter to rows whose cosine similarity to the given embedding is at
-     * least $minSimilarity. Mirrors Laravel's AI SDK whereVectorSimilarTo().
+     * least $minSimilarity, most similar first unless $order is false.
+     * Mirrors Laravel's AI SDK whereVectorSimilarTo(), defaults included.
      * Unlike whereVector(), a string $embedding is text to embed, not a
      * packed binary vector - see resolveEmbeddingInput().
+     *
+     * @param  array<int, float|int>|string|Arrayable<int, float|int>  $embedding
      */
-    public function whereVectorSimilarTo(string $column, array|string $embedding, float $minSimilarity = 0.0): static
+    public function whereVectorSimilarTo(string $column, array|string|Arrayable $embedding, float $minSimilarity = 0.6, bool $order = true): static
     {
         $binaryVector = $this->embeddingBinaryVector($column, $embedding);
         $this->whereRaw("{$this->cosim($binaryVector, $column)} >= CAST(? AS REAL)", [$binaryVector, $minSimilarity]);
+
+        // Most similar first, as the AI SDK's: by distance, ascending.
+        if ($order) {
+            $this->orderByRaw("{$this->cosim($binaryVector, $column)} DESC", [$binaryVector]);
+        }
 
         return $this;
     }
 
     /**
      * Select the cosine distance (1 - cosine similarity) to the given
-     * embedding as $as. Mirrors Laravel's AI SDK selectVectorDistance().
+     * embedding as $as ("{column}_distance" by default). Mirrors Laravel's
+     * AI SDK selectVectorDistance().
      * vector-lite only supports cosine distance, not L2/inner-product.
+     *
+     * @param  array<int, float|int>|string|Arrayable<int, float|int>  $embedding
      */
-    public function selectVectorDistance(string $column, array|string $embedding, string $as = 'distance'): static
+    public function selectVectorDistance(string $column, array|string|Arrayable $embedding, ?string $as = null): static
     {
         $binaryVector = $this->embeddingBinaryVector($column, $embedding);
-        $this->selectRaw("(1 - {$this->cosim($binaryVector, $column)}) as {$this->alias($as)}", [$binaryVector]);
+        $this->selectRaw("(1 - {$this->cosim($binaryVector, $column)}) as {$this->alias($as ?? $column.'_distance')}", [$binaryVector]);
 
         return $this;
     }
@@ -576,20 +849,36 @@ class VectorLiteQueryBuilder extends Builder
      * Filter to rows whose cosine distance (1 - cosine similarity) to the
      * given embedding is less than $maxDistance. Mirrors Laravel's AI SDK
      * whereVectorDistanceLessThan().
+     *
+     * @param  array<int, float|int>|string|Arrayable<int, float|int>  $embedding
      */
-    public function whereVectorDistanceLessThan(string $column, array|string $embedding, float $maxDistance): static
+    public function whereVectorDistanceLessThan(string $column, array|string|Arrayable $embedding, float $maxDistance, string $boolean = 'and'): static
     {
         $binaryVector = $this->embeddingBinaryVector($column, $embedding);
-        $this->whereRaw("(1 - {$this->cosim($binaryVector, $column)}) < CAST(? AS REAL)", [$binaryVector, $maxDistance]);
+        // At most $maxDistance, as the AI SDK's.
+        $this->whereRaw("(1 - {$this->cosim($binaryVector, $column)}) <= CAST(? AS REAL)", [$binaryVector, $maxDistance], $boolean);
 
         return $this;
     }
 
     /**
+     * whereVectorDistanceLessThan(), joined with "or". Mirrors Laravel's AI
+     * SDK orWhereVectorDistanceLessThan().
+     *
+     * @param  array<int, float|int>|string|Arrayable<int, float|int>  $embedding
+     */
+    public function orWhereVectorDistanceLessThan(string $column, array|string|Arrayable $embedding, float $maxDistance): static
+    {
+        return $this->whereVectorDistanceLessThan($column, $embedding, $maxDistance, 'or');
+    }
+
+    /**
      * Order by cosine distance (1 - cosine similarity) to the given
      * embedding, closest first. Mirrors Laravel's AI SDK orderByVectorDistance().
+     *
+     * @param  array<int, float|int>|string|Arrayable<int, float|int>  $embedding
      */
-    public function orderByVectorDistance(string $column, array|string $embedding): static
+    public function orderByVectorDistance(string $column, array|string|Arrayable $embedding): static
     {
         $binaryVector = $this->embeddingBinaryVector($column, $embedding);
         $this->orderByRaw("(1 - {$this->cosim($binaryVector, $column)}) ASC", [$binaryVector]);
@@ -597,13 +886,27 @@ class VectorLiteQueryBuilder extends Builder
         return $this;
     }
 
+    /**
+     * @param  array<int, float|int>|string|VectorModel|null  $vector
+     *
+     * @phpstan-assert-if-false !null $vector
+     */
     protected function shouldUseSimilarityAlias(array|string|null|VectorModel $vector): bool
     {
-        return is_null($vector) || $this->similarityColumnSelected;
+        if (is_null($vector)) {
+            return true;
+        }
+
+        // The selected column is the similarity to one vector: another
+        // vector gets its own.
+        return $this->similarityColumnSelected
+            && ($this->selectedSimilarityVector === null || $this->binaryVector($vector, false) === $this->selectedSimilarityVector);
     }
 
     /**
      * Add a having clause based on cosine similarity.
+     *
+     * @param  array<int, float|int>|string|VectorModel|null  $vector
      */
     public function havingSimilarity(array|string|null|VectorModel $vector = null, string $operator = '>', float $threshold = 0.0): static
     {
@@ -638,6 +941,8 @@ class VectorLiteQueryBuilder extends Builder
 
     /**
      * Order the query by cosine similarity.
+     *
+     * @param  array<int, float|int>|string|VectorModel|null  $vector
      */
     public function orderBySimilarity(array|string|null|VectorModel $vector = null, string $direction = 'DESC'): static
     {
@@ -664,6 +969,8 @@ class VectorLiteQueryBuilder extends Builder
 
     /**
      * Exclude given models from the query results.
+     *
+     * @param  iterable<VectorModel|int|string>|VectorModel|null  $models
      */
     public function withoutModels(null|iterable|VectorModel $models): static
     {
@@ -680,6 +987,8 @@ class VectorLiteQueryBuilder extends Builder
     /**
      * Force includes models in addition to the rest of the query,
      * so that they are always part of the result
+     *
+     * @param  iterable<VectorModel|int|string>|VectorModel|null  $models
      */
     public function orIncludeModels(null|iterable|VectorModel $models): static
     {
@@ -696,6 +1005,8 @@ class VectorLiteQueryBuilder extends Builder
      * Includes only the models in the arguments. Models that were never
      * saved stand for no row: a list of only such models matches nothing.
      * No list (null, or an empty one) leaves the query as it is.
+     *
+     * @param  iterable<VectorModel|int|string>|VectorModel|null  $models
      */
     public function includeModels(null|iterable|VectorModel $models): static
     {

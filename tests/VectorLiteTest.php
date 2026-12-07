@@ -4,6 +4,7 @@ use Illuminate\Support\Facades\DB;
 use ThaKladd\VectorLite\Enums\ReduceBy;
 use ThaKladd\VectorLite\Models\VectorModel;
 use ThaKladd\VectorLite\Support\ClusterCache;
+use ThaKladd\VectorLite\Support\SqliteFunctions;
 use ThaKladd\VectorLite\Support\VectorLiteConfig;
 use ThaKladd\VectorLite\Tests\Helpers\VectorTestHelpers;
 use ThaKladd\VectorLite\Tests\Models\Other;
@@ -150,6 +151,17 @@ it('can do clustering of vectors - sqlite', function () {
 
     $bestVectors = Vector::filterByClosestClusters()->searchBestByVector($vectorModel->vector, 10);
     $this->assertCount(10, $bestVectors);
+
+    // A search of the closest clusters compares a fraction of the rows.
+    $closest = VectorLite::clustering(new Vector)->closestClusterIds(VectorLite::clusteringBinaryOf($vectorModel));
+    $compared = Vector::query()->whereIn('vector_cluster_id', $closest)->orWhereNull('vector_cluster_id')->count();
+    $this->assertLessThan($vectorAmount / 4, $compared);
+
+    // With COSIM in C, 5000 rows are compared in less time than it takes to
+    // pick the clusters: the time saved shows in PHP, or with far more rows.
+    if (SqliteFunctions::computesInC(DB::connection())) {
+        return;
+    }
 
     // The best of several runs each, taken in turns: the table is small and
     // both searches take about a millisecond, so one-off work (reading the

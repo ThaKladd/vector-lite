@@ -23,6 +23,7 @@ class VectorModelCollection extends Collection
      * The vector the items are compared with, resolved once per call
      * instead of once per item - see query().
      *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      * @return array{vector: string, hash: ?string, clustering: ?string, clusteringHash: ?string, cache: bool}
      */
     private function query(array|string|VectorModel $vector): array
@@ -88,6 +89,7 @@ class VectorModelCollection extends Collection
      * Sets the similarity to the vector on every item, and returns the
      * similarities by position in the collection.
      *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      * @return array<int|string, float>
      */
     private function computeSimilarities(array|string|VectorModel $vector): array
@@ -106,6 +108,9 @@ class VectorModelCollection extends Collection
 
     /**
      * Search for the best matches with vector
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
+     * @return static<TModel>
      */
     public function searchBestByVector(array|string|VectorModel $vector, ?int $limit = 1): Collection
     {
@@ -128,6 +133,8 @@ class VectorModelCollection extends Collection
 
     /**
      * Sort the collection according to the similarity to vector
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      */
     public function sortBySimilarityToVector(array|string|VectorModel $vector, string $sortOrder = 'desc'): static
     {
@@ -147,6 +154,8 @@ class VectorModelCollection extends Collection
 
     /**
      * Filter the collection according to a similarity threshold
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      */
     public function filterAboveSimilarityThreshold(array|string|VectorModel $vector, float $threshold = 0.7): static
     {
@@ -164,6 +173,9 @@ class VectorModelCollection extends Collection
 
     /**
      * Pluck only the similarities to the given vector
+     *
+     * @param  array<int, float|int>|string|VectorModel|null  $vector
+     * @return array<int|string, float|null>
      */
     public function pluckSimilarities(null|array|string|VectorModel $vector = null): array
     {
@@ -181,6 +193,8 @@ class VectorModelCollection extends Collection
 
     /**
      * Add similarities to a vector for every item into the collection
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      */
     public function withSimilarities(array|string|VectorModel $vector): static
     {
@@ -191,6 +205,8 @@ class VectorModelCollection extends Collection
 
     /**
      * Return the best matched model from the collection
+     *
+     * @param  array<int, float|int>|string|VectorModel  $vector
      */
     public function findBestByVector(array|string|VectorModel $vector): ?Model
     {
@@ -227,10 +243,11 @@ class VectorModelCollection extends Collection
      * a userland parent that doesn't declare them).
      *
      * @param  TModel|iterable<TModel>|null  $value
+     * @param  mixed  ...$args
      * @return self<TModel>
      */
     public static function wrap($value, ...$args): self
     {
-        return new self(parent::wrap($value, ...$args)->all());
+        return new self(parent::wrap($value ?? [], ...$args)->all());
     }
 }

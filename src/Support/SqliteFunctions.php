@@ -41,6 +41,28 @@ class SqliteFunctions
     private static ?WeakMap $hooked = null;
 
     /**
+     * The PDOs on which COSIM is the C function of the library.
+     *
+     * @var WeakMap<PDO, true>|null
+     */
+    private static ?WeakMap $native = null;
+
+    /**
+     * Libraries that would not load, with why: tried once per process.
+     *
+     * @var array<string, string>
+     */
+    private static array $failed = [];
+
+    /**
+     * Whether the last PDO took the library - what a connection not opened
+     * yet will most likely do - and if not, why.
+     */
+    private static ?bool $loads = null;
+
+    private static ?string $reason = null;
+
+    /**
      * Hooks every connection the application has made, and every one it
      * makes from now on. Called once, from the service provider.
      */
@@ -51,19 +73,19 @@ class SqliteFunctions
         }
 
         try {
-            foreach ($app['db']->getConnections() as $connection) {
+            foreach ($app->make('db')->getConnections() as $connection) {
                 self::hook($connection);
             }
 
             if (class_exists(ConnectionEstablished::class)) {
-                $app['events']->listen(ConnectionEstablished::class, static function (ConnectionEstablished $event): void {
+                $app->make('events')->listen(ConnectionEstablished::class, static function (ConnectionEstablished $event): void {
                     self::hook($event->connection);
                 });
             } else {
                 // A Laravel without that event: the default connection up front
                 // (its PDO still isn't opened by this), the others when a
                 // vector query or a clustered model first uses them.
-                self::hook($app['db']->connection());
+                self::hook($app->make('db')->connection());
             }
         } catch (Throwable) {
             // No usable database configuration - nothing to register on.
@@ -161,7 +183,7 @@ class SqliteFunctions
     }
 
     /**
-     * Registers COSIM and COSIM_CACHE on a SQLite PDO object.
+     * Registers COSIM, COSIM_CACHE and COSIM_HEX on a SQLite PDO object.
      */
     public static function register(PDO $pdo): void
     {
@@ -186,7 +208,121 @@ class SqliteFunctions
 
         $pdo->{$createFunction}('COSIM_CACHE', [VectorLite::class, 'cosineSimilarityBinaryCache'], -1, $flags);
         $pdo->{$createFunction}('COSIM', [VectorLite::class, 'cosineSimilarityBinary'], -1, $flags);
+        // For a database that keeps its text in UTF-16: PHP is handed every
+        // argument of a function as text, so packed bytes - stored as a blob
+        // or not - would arrive converted. As hex digits they arrive as they are.
+        $pdo->{$createFunction}('COSIM_HEX', [VectorLite::class, 'cosineSimilarityHex'], 2, $flags);
 
         self::$registered[$pdo] = true;
+
+        self::loadLibrary($pdo);
+    }
+
+    /**
+     * COSIM in C: the library of FFI is also an SQLite extension, with a
+     * COSIM for exactly two arguments - which SQLite prefers to the PHP one
+     * above, registered for any number. Loaded where the PDO can load an
+     * extension: PHP 8.4's Pdo\Sqlite, which Laravel 11 and later open on
+     * PHP 8.4 and later, with an SQLite that allows it. Anywhere else, or
+     * when it fails, COSIM stays the PHP function, with the same results.
+     * Neither the "ffi" extension nor php.ini is involved.
+     */
+    private static function loadLibrary(PDO $pdo): void
+    {
+        if (! config('vector-lite.sqlite_extension', true)) {
+            self::unused('"vector-lite.sqlite_extension" is off');
+
+            return;
+        }
+
+        if (! method_exists($pdo, 'loadExtension')) {
+            self::unused(PHP_VERSION_ID < 80400
+                ? 'PHP '.PHP_MAJOR_VERSION.'.'.PHP_MINOR_VERSION.' can not load SQLite extensions through PDO - PHP 8.4 can'
+                : 'this PDO can not load SQLite extensions (a '.get_class($pdo).', not the Pdo\\Sqlite of PDO::connect(), or an SQLite built without them)');
+
+            return;
+        }
+
+        $path = VectorLiteFfi::libraryPath();
+        if ($path === null) {
+            $configured = config('vector-lite.ffi.library_path');
+            self::unused(is_string($configured) && $configured !== ''
+                ? "the library [{$configured}] does not exist"
+                : 'no library is shipped for '.PHP_OS_FAMILY.'/'.php_uname('m').' - compile resources/c/dot_product.c and set "vector-lite.ffi.library_path"');
+
+            return;
+        }
+
+        if (isset(self::$failed[$path])) {
+            self::unused(self::$failed[$path]);
+
+            return;
+        }
+
+        try {
+            $pdo->loadExtension($path);
+        } catch (Throwable $exception) {
+            // E.g. a library built from an older version of the file, or
+            // without sqlite3ext.h: the PHP function stays.
+            self::$failed[$path] = "the library [{$path}] does not load as an SQLite extension: ".$exception->getMessage();
+            self::unused(self::$failed[$path]);
+
+            return;
+        }
+
+        self::$native ??= new WeakMap;
+        self::$native[$pdo] = true;
+        self::$loads = true;
+        self::$reason = null;
+    }
+
+    private static function unused(string $reason): void
+    {
+        self::$loads = false;
+        self::$reason = $reason;
+    }
+
+    /**
+     * Whether COSIM is the C function on this connection. One not opened
+     * yet most likely does what the last one did.
+     */
+    public static function computesInC(ConnectionInterface $connection): bool
+    {
+        if (! $connection instanceof Connection) {
+            return false;
+        }
+
+        $pdo = $connection->getRawPdo();
+        if ($pdo instanceof PDO) {
+            return self::$native !== null && isset(self::$native[$pdo]);
+        }
+
+        return self::$loads === true;
+    }
+
+    /**
+     * For `php artisan vector-lite:status`: opens the connection.
+     *
+     * @return array{c: bool, reason: ?string}
+     */
+    public static function status(Connection $connection): array
+    {
+        self::hook($connection);
+        $pdo = $connection->getPdo();
+        self::register($pdo);
+
+        $c = self::computesInC($connection);
+
+        return ['c' => $c, 'reason' => $c ? null : (self::$reason ?? 'unknown')];
+    }
+
+    /**
+     * Forget which libraries failed, e.g. between tests.
+     */
+    public static function reset(): void
+    {
+        self::$failed = [];
+        self::$loads = null;
+        self::$reason = null;
     }
 }
