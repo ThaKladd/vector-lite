@@ -2,6 +2,18 @@
 
 All notable changes to `vector-lite` will be documented in this file.
 
+## v1.0.1 - Publish the cluster versions migration - 2026-12-07
+
+Step 3 of the upgrade to 1.0 works now: `php artisan vendor:publish --tag=vector-lite-migrations` publishes the migration of the `vector_lite_cluster_versions` table. In 1.0.0 it published nothing.
+
+### Fixed
+
+- `vendor:publish --tag=vector-lite-migrations` publishes the cluster versions migration, as UPGRADING.md, the README and `vector-lite:status` say. The service provider replaced the `register()` and `boot()` of spatie/laravel-package-tools without calling them, so the package was never configured. Its own work now runs in the hooks those methods call.
+
+### Upgrading
+
+Nothing to do. If you upgraded to 1.0.0 and published nothing in step 3, run it again now, then `php artisan migrate`. If you copied the migration by hand instead, you have the table and nothing more to do (publishing it again does no harm: the migration skips a table that is already there).
+
 ## v1.0.0 - Clustering rewrite and the math in C - 2026-12-07
 
 The first stable release: from here on vector-lite follows semantic versioning. Clusters are made with k-means, the math runs in C wherever PHP allows it, and PostgreSQL, PHP 8.5 and PHP 8.6 are supported.
