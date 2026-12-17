@@ -106,6 +106,9 @@ return [
     | these following options available:
     | - 'rpm' (default): Random Projection Method, which reduces by random projection.
     | - 'new': Creates a new embedding with the specified dimensions. This requires an OpenAI API key. TODO: WORK OUT WHEN LONG VECTOR IS PRESENT BUT NO SHORT
+    | - 'truncate': The first dimensions of the vector, as they are. Better than
+    |   'rpm' for models trained to be shortened (Matryoshka), such as OpenAI's
+    |   text-embedding-3 and nomic-embed-text-v1.5. Not for any other model.
     | - 'chunked_aggregation': Aggregating mean chunks of the vector into a new one.
     | - 'pca': Principal Component Analysis, RPM, but PCA when total vectors are more than 10,000. TODO: NOT YET IMPLEMENTED. NEED PYTHON.
     |
@@ -119,7 +122,7 @@ return [
     | PHP, building clusters from them takes several times longer.
     |
     | After changing any of these on a table that has clusters, rebuild them:
-    | php artisan vector-lite:recluster "App\Models\YourModel"
+    | php artisan vector-lite:recluster "App\Models\YourModel" --reproject
     */
     'default_dimensions' => (int) env('VECTOR_LITE_DEFAULT_DIMENSIONS', 1536), // Default dimensions for vectors
     'use_clustering_dimensions' => true, // Use clustering dimensions for clustering

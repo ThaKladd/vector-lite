@@ -3,6 +3,7 @@
 use Illuminate\Support\Facades\Http;
 use ThaKladd\VectorLite\Enums\ReduceBy;
 use ThaKladd\VectorLite\Tests\Helpers\VectorTestHelpers;
+use ThaKladd\VectorLite\VectorLite;
 
 uses(VectorTestHelpers::class);
 
@@ -128,7 +129,7 @@ it('ignores a packed copy that does not belong to the JSON file, and writes a ne
 it('says which method reduces text when a vector method is given a string', function (ReduceBy $method) {
     expect(fn () => $method->reduceVector('some text', 6))
         ->toThrow(InvalidArgumentException::class, 'only ReduceBy::NEW_EMBEDDING reduces text');
-})->with([ReduceBy::RPM, ReduceBy::CHUNKED_AGGREGATION]);
+})->with([ReduceBy::RPM, ReduceBy::CHUNKED_AGGREGATION, ReduceBy::TRUNCATE]);
 
 it('makes the same projection matrix for the same sizes on every machine, and leaves mt_rand() alone', function () {
     $make = new ReflectionMethod(ReduceBy::class, 'loadOrCreateMatrix');
@@ -169,4 +170,21 @@ it('makes the same projection matrix for the same sizes on every machine, and le
         array_map('unlink', glob("{$dir}/*") ?: []);
         rmdir($dir);
     }
+});
+
+it('keeps the first dimensions with TRUNCATE, the same from a list and from a packed vector', function () {
+    $vector = [0.5, -0.25, 0.125, 1.0, 2.0];
+
+    expect(ReduceBy::TRUNCATE->reduceVector($vector, 3))->toBe([0.5, -0.25, 0.125]);
+    expect(ReduceBy::TRUNCATE->reduceBinaryVector(pack('f*', ...$vector), 3))->toBe([0.5, -0.25, 0.125]);
+});
+
+it('takes the reduction method from the config by its value too', function () {
+    config()->set('vector-lite.reduction_method', 'truncate');
+    $binary = VectorLite::normalizeToBinary($this->createVectorArray(36))[0];
+
+    $expected = VectorLite::normalizeToBinary(array_slice(VectorLite::binaryVectorToArray($binary), 0, 6))[0];
+
+    expect(VectorLite::toClusteringBinary($binary))->toBe($expected);
+    expect(VectorLite::reducedVector($binary)[0])->toBe($expected);
 });

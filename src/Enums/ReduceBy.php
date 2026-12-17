@@ -15,12 +15,19 @@ enum ReduceBy: string
     case RPM = 'rpm'; // Random Projection Method
     /**
      * A second, smaller embedding of the text. Not usable for clustering
-     * (use RPM or CHUNKED_AGGREGATION): a model's vector is reduced where
+     * (use one of the others): a model's vector is reduced where
      * only the vector is known, not the text it was made from. Kept for
      * callers of reduceVector() with text.
      */
     case NEW_EMBEDDING = 'new_embedding';
     case CHUNKED_AGGREGATION = 'chunked_aggregation'; // Aggregate chunks of the vector into a new one
+    /**
+     * The first dimensions of the vector, as they are. Only for embedding
+     * models trained to be shortened (Matryoshka representation learning),
+     * which put what matters most first. With any other model the first
+     * dimensions say no more than the rest: use RPM.
+     */
+    case TRUNCATE = 'truncate';
 
     /**
      * Identifies a projection matrix cache file written by this class.
@@ -38,14 +45,15 @@ enum ReduceBy: string
         return match ($this) {
             self::RPM => $this->reduceByRandomProjection(self::vectorArgument($vectorData), $toDimensions),
             self::CHUNKED_AGGREGATION => $this->reduceByChunkedAggregation(self::vectorArgument($vectorData), $toDimensions),
+            self::TRUNCATE => array_slice(self::vectorArgument($vectorData), 0, $toDimensions),
             self::NEW_EMBEDDING => is_string($vectorData)
                 ? $this->createNewEmbedding($vectorData, $toDimensions)
-                : throw new LogicException('The "new_embedding" reduction method embeds text, and a vector is reduced where only the vector is known. Set "reduction_method" to ReduceBy::RPM (the default) or ReduceBy::CHUNKED_AGGREGATION, or turn "use_clustering_dimensions" off.'),
+                : throw new LogicException('The "new_embedding" reduction method embeds text, and a vector is reduced where only the vector is known. Set "reduction_method" to ReduceBy::RPM (the default), ReduceBy::TRUNCATE or ReduceBy::CHUNKED_AGGREGATION, or turn "use_clustering_dimensions" off.'),
         };
     }
 
     /**
-     * RPM and CHUNKED_AGGREGATION reduce a list of floats; only NEW_EMBEDDING takes text.
+     * Every method reduces a list of floats, except NEW_EMBEDDING: that takes text.
      *
      * @param  array<int, float|int>|string  $vectorData
      * @return array<int, float|int>
@@ -72,6 +80,10 @@ enum ReduceBy: string
 
         if ($this === self::RPM) {
             return $this->projectBinary($binaryVector, $toDimensions);
+        }
+
+        if ($this === self::TRUNCATE) {
+            return VectorLite::binaryVectorToArray(substr($binaryVector, 0, $toDimensions * 4));
         }
 
         return $this->reduceVector(VectorLite::binaryVectorToArray($binaryVector), $toDimensions);

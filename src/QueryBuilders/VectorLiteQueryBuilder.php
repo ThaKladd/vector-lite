@@ -63,6 +63,14 @@ class VectorLiteQueryBuilder extends Builder
     protected ?int $clusterLimit = null;
 
     /**
+     * Whether shortlist() was asked for, and how many rows it keeps: null
+     * picks it from the limit of the search.
+     */
+    private bool $usesShortlist = false;
+
+    private ?int $shortlistAmount = null;
+
+    /**
      * Set the cluster amount limit to work with
      */
     private function clusterAmount(?int $limit): static
@@ -441,7 +449,8 @@ class VectorLiteQueryBuilder extends Builder
         $key = $model->getKeyName();
         $alias = $model::similarityAlias();
 
-        $best = clone $query;
+        $best = $direction === 'desc' ? $this->shortlisted($query) : null;
+        $best ??= clone $query;
         $best->columns = [new Expression($query->getGrammar()->wrap($table.'.'.$key).', '.$this->similaritySelect)];
 
         $rows = $query->newQuery()
@@ -457,6 +466,89 @@ class VectorLiteQueryBuilder extends Builder
         $models = $model->hydrate($rows->get()->all())->all();
 
         return $models;
+    }
+
+    /**
+     * The plain search of getModels(), with only the shortlisted rows as
+     * candidates - null when the query doesn't ask for a shortlist, or there
+     * are no reduced vectors to make one from: every candidate is then
+     * compared by its whole vector.
+     *
+     * The shortlist is the rows whose reduced vector is closest to the
+     * reduced query, plus every row without a reduced vector of the current
+     * size (inserted in bulk, or from before "clustering_dimensions" was
+     * changed), which only its whole vector can tell anything about.
+     */
+    private function shortlisted(QueryBuilder $query): ?QueryBuilder
+    {
+        $model = $this->resolveModel();
+        $binaryVector = $this->selectedSimilarityVector;
+        $config = VectorLiteConfig::getInstance();
+        $connection = $query->getConnection();
+        $small = $model::vectorColumn().'_small';
+        $bytes = $config->clusteringDimensions * 4;
+
+        if (
+            ! $this->usesShortlist
+            || $binaryVector === null
+            || ! $config->useClusteringDimensions
+            || strlen($binaryVector) <= $bytes
+            || $model->isCluster()
+            || ! $connection instanceof Connection
+            || ! VectorLite::hasColumn($connection, $model->getTable(), $small)
+        ) {
+            return null;
+        }
+
+        $reduced = VectorLite::toClusteringBinary($binaryVector);
+        $limit = (int) $query->limit;
+        $amount = max($this->shortlistAmount ?? max(300, $limit * 30), $limit + (int) $query->offset);
+        $key = $model->getTable().'.'.$model->getKeyName();
+        $column = $query->getGrammar()->wrap($model->getTable().'.'.$small);
+
+        // The candidates of the search, without its score, order and limit.
+        $candidates = clone $query;
+        $candidates->columns = [$key];
+        $candidates->orders = null;
+        $candidates->limit = null;
+        $candidates->offset = null;
+        $candidates->setBindings([], 'select');
+        $candidates->setBindings([], 'order');
+
+        $similarity = $this->cosim($reduced, $small, false);
+        $best = clone $query;
+        $best->wheres = [];
+        $best->setBindings([], 'where');
+
+        // One look at every candidate: the rows that have no such vector
+        // come first, so when the first row has one, all of them do.
+        $isReduced = "length(cast({$column} as blob)) = {$bytes}";
+        $closest = (clone $candidates)
+            ->selectRaw("case when {$isReduced} then {$similarity} else 2 end as vl_closeness", [$reduced])
+            ->orderByDesc('vl_closeness')
+            ->limit($amount)
+            ->get();
+
+        if ((float) ($closest[0]->vl_closeness ?? 0) < 1.5) {
+            $keys = $closest->pluck($model->getKeyName())->all();
+
+            return $keys === array_filter($keys, 'is_int') ? $best->whereIntegerInRaw($key, $keys) : $best->whereIn($key, $keys);
+        }
+
+        $closest = (clone $candidates)->orderByRaw("{$similarity} desc", [$reduced])->limit($amount);
+
+        // The conditions of the search go in parentheses: after an "or", the
+        // one added here would count for the last of them only, and rows that
+        // have a reduced vector would get past the shortlist.
+        $conditions = $candidates->forNestedWhere();
+        $conditions->wheres = $candidates->wheres;
+        $conditions->setBindings($candidates->getRawBindings()['where'], 'where');
+        $candidates->wheres = [];
+        $candidates->setBindings([], 'where');
+        $candidates->addNestedWhereQuery($conditions)->whereRaw("({$column} is null or not {$isReduced})");
+
+        return $best->whereIn($key, $query->newQuery()->fromSub($closest, 'vl_closest')
+            ->unionAll($query->newQuery()->fromSub($candidates, 'vl_not_reduced')));
     }
 
     /**
@@ -516,8 +608,10 @@ class VectorLiteQueryBuilder extends Builder
      * two vectors - is only worth it when similarity is computed in PHP, and
      * only possible when the table has the "_hash" column. With the FFI
      * library a similarity is computed as fast as it could be looked up.
+     * Off with $cached: reading the hash takes the row itself, where an
+     * index on the vector column could do without.
      */
-    private function cosim(string $binaryVector, ?string $column = null): string
+    private function cosim(string $binaryVector, ?string $column = null, bool $cached = true): string
     {
         $model = $this->resolveModel();
         $grammar = $this->getGrammar();
@@ -537,7 +631,8 @@ class VectorLiteQueryBuilder extends Builder
         }
 
         if (
-            $this->useCachedCosim()
+            $cached
+            && $this->useCachedCosim()
             && ! VectorLiteFfi::isAvailable()
             && ! SqliteFunctions::computesInC($connection)
             && $this->hasVectorHashColumn($model, $columnName.'_hash')
@@ -626,6 +721,31 @@ class VectorLiteQueryBuilder extends Builder
     {
         $this->deferClusterFilter = true;
         $this->clusterAmount($amount);
+
+        return $this;
+    }
+
+    /**
+     * Lets a search for the best few rows compare reduced vectors first, and
+     * the whole vectors of only the rows that come out closest - the
+     * shortlist. The score and the order of the result come from the whole
+     * vectors, as without it; the price is that a match the reduced vectors
+     * rank below the shortlist is missed. Goes well together with
+     * filterByClosestClusters().
+     *
+     * Without an amount the shortlist is 30 rows per result asked for, and
+     * at least 300. It takes the "_small" columns ("use_clustering_dimensions"),
+     * and an index on the cluster column and "{vector}_small" to be fast -
+     * see the README.
+     *
+     * For bestByVector(), searchBestByVector() and findBestByVector() with a
+     * limit, on SQLite. Any other query, and a model without reduced
+     * vectors, compares whole vectors only, as if it was not called.
+     */
+    public function shortlist(?int $amount = null): static
+    {
+        $this->usesShortlist = true;
+        $this->shortlistAmount = $amount === null ? null : max(1, $amount);
 
         return $this;
     }

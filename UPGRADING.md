@@ -1,5 +1,14 @@
 # Upgrading
 
+## From 1.1 to 1.2
+
+No migrations, configuration changes or cluster rebuilds are required. Both new features are off until you choose them:
+
+-   `'reduction_method' => ReduceBy::TRUNCATE` clusters by the first dimensions of each vector, for embedding models that are trained to be shortened. Run `vector-lite:recluster` with `--reproject` after you change it. See [Shorter vectors from your model](README.md#shorter-vectors-from-your-model).
+-   `->shortlist()` on a search compares short vectors first. It needs an index to be fast. See [A shortlist first](README.md#a-shortlist-first).
+
+If you have a `match` on `ReduceBy` in your own code, it has one more case to handle.
+
 ## From 1.0 to 1.1
 
 No migrations, configuration changes or cluster rebuilds are required. If your embedding text reads relations, you can now pass `--with=author` to `vector-lite:reembed` to load the author once per batch and again when checking for changes. Repeat `--with` for each relation.

@@ -191,6 +191,7 @@ For `$vector`, pass an array of floats, a packed vector, or another model that h
 ```php
 $modelQuery = YourModel::query();
 $modelQuery->filterByClosestClusters();     // or ->filterByClosestClusters(10) - see "Clustering" below
+$modelQuery->shortlist();                   // or ->shortlist(500) - see "A shortlist first" below
 $modelQuery->getBestClustersByVector($vector, 3);
 $modelQuery->findBestClustersByVector($vector);
 $modelQuery->selectSimilarity($vector);
@@ -311,6 +312,56 @@ Schema::table('links', function (Blueprint $table) {
     $table->string('vector_small_hash')->nullable()->index();
 });
 ```
+
+### Shorter vectors from your model
+
+Some embedding models are trained so that the first part of a vector works as a smaller vector on its own (look for "Matryoshka", or a `dimensions` option, in the model's documentation). `nomic-embed-text-v1.5` and OpenAI's `text-embedding-3` models are like that. With such a model you can let vector-lite use the first dimensions as they are, instead of a random projection of all of them:
+
+```php
+'reduction_method' => \ThaKladd\VectorLite\Enums\ReduceBy::TRUNCATE,
+```
+
+Then run `php artisan vector-lite:recluster "App\Models\Link" --reproject`, since the reduced vectors you already have were made the other way. With `nomic-embed-text-v1.5` the clusters found **92.9%** of the true ten best matches this way, against 84.3% with the random projection, both with 64 dimensions. It needs no `random_project_*.json` file either. With a model that is not trained for it, stay with the default.
+
+### A shortlist first
+
+`shortlist()` makes a search compare the short vectors first, and then the full vectors of only the rows that came out closest. The scores and the order you get are from the full vectors, as always.
+
+```php
+$matches = Link::query()
+    ->filterByClosestClusters()
+    ->shortlist()
+    ->searchBestByVector($vector, 10);
+```
+
+To get something out of it, do these three things first:
+
+1.  Make the short vectors good enough to choose by. `ReduceBy::TRUNCATE` with `'clustering_dimensions' => 128` is what the numbers below are from. 64 dimensions from a random projection lose too many matches.
+2.  Add an index with the cluster column and the short vector, so that SQLite can read the short vectors without going through the rows:
+
+    ```php
+    Schema::table('links', function (Blueprint $table) {
+        $table->index(['link_cluster_id', 'vector_small']);
+    });
+    ```
+
+3.  Run `php artisan vector-lite:recluster "App\Models\Link" --reproject`.
+
+These are the same 100,000 documents, queries and exact matches as in the [benchmark](https://github.com/ThaKladd/vector-lite-benchmark), measured with v1.2.0 on the same machine but with the database on disk, so compare the rows with each other and not with the other tables. Each time is the middle one of three runs.
+
+| Short vectors | Clusters searched | Shortlist | Median | Recall@10 |
+| --- | ---: | :---: | ---: | ---: |
+| 64, random projection (default) | 19 | no | 7.12 ms | 84.3% |
+| 64, truncated | 19 | no | 6.51 ms | 92.9% |
+| none, full vectors | 20 | no | 6.05 ms | 96.1% |
+| 128, truncated | 19 | yes | **3.12 ms** | 93.9% |
+| 128, truncated | 40 | yes | 5.06 ms | **96.8%** |
+| 128, truncated | every row | no | 44.9 ms | 100% |
+| 128, truncated | every row | yes | 22.7 ms | 99.3% |
+
+The shortlist holds 30 rows for every result you ask for, and at least 300. `->shortlist(500)` sets it yourself: a longer one misses less and takes longer. The index took 62 MB here, on a table of 421 MB.
+
+It works for `bestByVector()`, `searchBestByVector()` and `findBestByVector()` with a limit, on SQLite. In any other query it changes nothing, and neither does it on a model without short vectors. Rows that have no short vector yet are always compared by their full one. If your searches filter on other columns too, put those in the index before `vector_small`, or SQLite has to read the rows after all.
 
 ### Keeping clusters in shape
 
