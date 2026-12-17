@@ -2,6 +2,31 @@
 
 All notable changes to `vector-lite` will be documented in this file.
 
+## v1.2.0 - Shortlist search and truncated vectors - 2026-12-17
+
+This release adds two opt-in features that make a clustered search faster and let it find more of the best matches. Nothing changes until you turn them on.
+
+### Added
+
+- `->shortlist()` on a search compares the short vectors first, and then the full vectors of only the rows that came out closest. Scores and order still come from the full vectors. It works for `bestByVector()`, `searchBestByVector()` and `findBestByVector()` with a limit, on SQLite, and needs an index to be fast. See [A shortlist first](https://github.com/ThaKladd/vector-lite/blob/v1.2.0/README.md#a-shortlist-first).
+- `ReduceBy::TRUNCATE` uses the first dimensions of each vector for the clusters, instead of a random projection of all of them. It is for embedding models trained to be shortened, such as `nomic-embed-text-v1.5` and OpenAI's `text-embedding-3` models. See [Shorter vectors from your model](https://github.com/ThaKladd/vector-lite/blob/v1.2.0/README.md#shorter-vectors-from-your-model).
+
+### Performance
+
+On 100,000 AG News documents with 768-dimensional `nomic-embed-text-v1.5` vectors and 1,000 queries, with the automatic number of clusters:
+
+| Short vectors | Shortlist | Median | Recall@10 |
+| --- | :---: | ---: | ---: |
+| 64, random projection (default) | no | 7.12 ms | 84.3% |
+| 64, truncated | no | 6.51 ms | 92.9% |
+| 128, truncated | yes | 3.12 ms | 93.9% |
+
+Other embedding models can give other numbers, so measure with your own data.
+
+### Upgrading
+
+No migrations, configuration changes or cluster rebuilds are required. To use the new features, follow the steps in the README, and run `vector-lite:recluster` with `--reproject` after changing `reduction_method`. If you have a `match` on `ReduceBy` in your own code, it has one more case to handle.
+
 ## v1.1.0 - Faster clustered search and eager loading for re-embedding - 2026-12-17
 
 ### Fixed
