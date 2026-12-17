@@ -214,3 +214,43 @@ it('says how to rebuild the clusters when the rebuild after re-embedding fails',
 
     expect(Vector::all()->every(fn (Vector $vector) => ! $vector->hasStaleEmbedding()))->toBeTrue();
 });
+
+it('loads the requested relations once per batch and once again when checking for changes', function () {
+    seedEmbeddedVectors($this, 8);
+    $reads = 0;
+    DB::listen(function ($event) use (&$reads) {
+        if (str_contains($event->sql, 'from "others"')) {
+            $reads++;
+        }
+    });
+
+    $this->artisan('vector-lite:reembed', [
+        'model' => Vector::class,
+        '--chunk' => 5,
+        '--with' => ['other'],
+    ])->assertSuccessful();
+
+    expect($reads)->toBe(4);
+    expect(Vector::all()->every(fn (Vector $vector) => ! $vector->hasStaleEmbedding()))->toBeTrue();
+});
+
+it('discards an embedding if an eager loaded relation changed during the request', function () {
+    seedEmbeddedVectors($this, 2);
+    switchToLocalQwen(24);
+    $before = Vector::orderBy('id')->pluck('vector')->all();
+
+    Http::fake(['*' => function (Request $request) {
+        DB::table('others')->where('id', 1)->update(['description' => 'edited during embedding']);
+
+        return Http::response($this->embeddingResponse(
+            array_map(fn () => $this->createVectorArray(24), (array) $request['input'])
+        ));
+    }]);
+
+    $this->artisan('vector-lite:reembed', ['model' => Vector::class, '--with' => ['other']])
+        ->expectsOutputToContain('Nothing was re-embedded')
+        ->assertSuccessful();
+
+    expect(DB::table('others')->value('description'))->toBe('edited during embedding');
+    expect(Vector::orderBy('id')->pluck('vector')->all())->toBe($before);
+});

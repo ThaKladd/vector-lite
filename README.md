@@ -186,7 +186,7 @@ On the model you also have two methods to get matching vectors `$model->findBest
 
 The scopes, and the custom querybuilder, is only with SQLite - on whichever connection your model uses, not only the default one. What you can use with other databases is listed under [Other databases than SQLite](#other-databases-than-sqlite).
 
-Everywhere a `$vector` goes in, you can give an array of floats, the packed vector as it is stored in the database, or simply another model that has a vector.
+For `$vector`, pass an array of floats, a packed vector, or another model that has a vector. Searches normalize packed float32 queries just as they do arrays. For example, `pack('f*', 3, 4)` and `[3, 4]` give the same ranking. A packed query with an incomplete float scores as a non-match.
 
 ```php
 $modelQuery = YourModel::query();
@@ -278,8 +278,8 @@ $matches = Link::query()
 
 ### How it works
 
--   Every cluster has a centroid: the average of the vectors that were in it when it was made, or last cut in two. A new row joins the cluster with the centroid closest to it, without moving the centroid. When a cluster grows past `clusters_size` rows it is cut in two, and when a cluster loses its last row it is removed. All of this happens when you save and delete your models - a few small queries per save. A rebuild (see below) makes every centroid the exact average again.
--   A search compares its vector with the centroids (they are kept in memory, and with FFI it is a single call to C), picks the closest clusters, and only compares with the rows in those. Rows that are not in any cluster (yet) are always compared too.
+-   Each cluster has a representative vector called its centroid. A new row joins the cluster with the closest centroid, without moving it. When a cluster grows past `clusters_size` rows it splits in two, and when it loses its last row it disappears. A rebuild trains centroids with k-means on a sample of the table, then assigns all rows to clusters.
+-   A search picks the closest centroids and compares the query with the rows in those clusters. It also searches rows that have yet to join a cluster. With FFI the library scores the centroids in one call. Without FFI, SQLite can score them directly with its native `COSIM` extension on UTF-8 databases with a single connection for reads and writes. Otherwise PHP compares them in memory.
 -   The price you pay: a good match that sits in a cluster further away is missed. If you search more clusters you find more of them, but it takes longer.
 
 ### How many clusters to search
@@ -351,7 +351,7 @@ Without it, every cluster search reads the whole table (with 100,000 rows: aroun
 
 ### The table of cluster versions
 
-Every PHP process keeps the centroids in memory, and before it uses them, it checks that no other process has changed the clusters in the meantime. With the table `vector_lite_cluster_versions`, that check reads one row. Without it, the check counts the clusters, which is more work the more clusters there are (26 µs instead of 1 µs with 368 clusters), and a change made by another process can go unnoticed for up to 30 seconds - the counts stay right, but a new row may join a cluster that is not quite the closest one.
+When a PHP process uses the in-memory centroid index, it first checks whether another process has changed the clusters. With the table `vector_lite_cluster_versions`, that check reads one row. Without it, the check counts the clusters, which is more work the more clusters there are (26 µs instead of 1 µs with 368 clusters), and a change made by another process can go unnoticed for up to 30 seconds - the counts stay right, but a new row may join a cluster that is not quite the closest one.
 
 The migrations made by `vector-lite:cluster` add the table. If your clusters were set up by an earlier version, publish the migration and run it:
 
@@ -369,7 +369,7 @@ The table is shared by all the clustered models in the database. If they are on 
 | `vector-lite:make` | Asks for a model and makes the migration that adds the vector columns to its table. Offers to add clustering as well. |
 | `vector-lite:cluster {table}` | Makes the cluster table and the cluster model for a table that has vectors. |
 | `vector-lite:recluster {model}` | Rebuilds the clusters of a model from all of its rows at once. `--chunk=2000` for how many rows it moves at a time, `--reproject` to compute the reduced vectors again first. |
-| `vector-lite:reembed {model}` | Embeds the rows again, for instance after switching embedding model, and then rebuilds the clusters. `--chunk=100`, `--only-stale`, `--keep-clusters` - see [Switching models](#switching-models). |
+| `vector-lite:reembed {model}` | Embeds the rows again, for instance after switching embedding model, and then rebuilds the clusters. `--chunk=100`, `--with=relation` (repeatable), `--only-stale`, `--keep-clusters` - see [Switching models](#switching-models). |
 | `vector-lite:status {model?*}` | Shows how vector-lite runs here: C or PHP (FFI, and COSIM in SQLite searches), the cache, the clusters of your models (all in `app/Models` if you name none), and what would make it faster. |
 
 The model can be given as `"App\Models\Link"` or just `Link`.
@@ -438,6 +438,8 @@ To enforce that, each row's `embed_hash` covers the embedding text *and* the set
    ```
 
 The command sends one request per chunk and shows a progress bar. When it's done it rebuilds the model's clusters from scratch, because the old cluster vectors are in the old model's space. Use `--only-stale` to skip rows that are already up to date, for example to resume after a failure. Without the command, rows re-embed one by one as they are saved.
+
+If your embedding text uses relations, you can eager load them for each batch. For `$embedFields = ['title', 'author.name', 'tags.name']`, add `--with=author --with=tags`. The command reads these relations again after the embedding request so it can skip rows whose text changed in the meantime.
 
 Until it finishes, old and new vectors are mixed. A pair of vectors with different lengths is never scored: it gets a similarity of `-1`, both in SQL (`COSIM`/`COSIM_CACHE`) and in PHP, so such rows sort last and fail any threshold. A new model with the *same* dimensions can't be detected that way, so re-embed before trusting search results.
 
@@ -684,7 +686,7 @@ What it needs:
 
 ### The similarity cache (PHP only)
 
-Without FFI, `COSIM_CACHE` remembers the similarities it has calculated, and the vectors it had to unpack more than once, for as long as the request or job lasts. So the idea with the cache is that it helps when you compare the same vectors again and again in the same session. Both parts have a limit, so that a long search can't make PHP run out of memory: `cache_memory_limit` (megabytes of unpacked vectors, 32 by default) and `cache_max_similarities` (200,000 by default).
+When PHP computes similarities, `COSIM_CACHE` remembers the scores and the vectors it had to unpack more than once. This helps when a request or job compares the same vectors repeatedly. `cache_memory_limit` budgets the unpacked vectors in MiB (32 by default), including an estimate for the keys and cache entries. PHP's array allocation varies with the number of dimensions. The filter that tracks which vectors have already been seen uses another 128 KiB. `cache_max_similarities` separately limits the number of scores (200,000 by default).
 
 If you set `VECTOR_LITE_CACHE_DRIVER` to one of your cache stores (`redis` for instance), the similarities are also kept between requests: they are written once when the request or job ends, and read back when they are first needed. A long-running worker can call `VectorLite::persistCache()` between its jobs.
 

@@ -1,5 +1,9 @@
 # Upgrading
 
+## From 1.0 to 1.1
+
+No migrations, configuration changes or cluster rebuilds are required. If your embedding text reads relations, you can now pass `--with=author` to `vector-lite:reembed` to load the author once per batch and again when checking for changes. Repeat `--with` for each relation.
+
 ## From 0.5 to 1.0
 
 Nothing in your own code has to change. To get what this release is about - fast and accurate cluster searches - do these four things once.

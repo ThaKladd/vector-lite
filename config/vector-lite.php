@@ -173,10 +173,10 @@ return [
      * vectors it had to unpack more than once, so comparing the same vectors
      * again is cheaper. Both are bounded:
      *
-     * - cache_memory_limit: megabytes of unpacked vectors to hold. An unpacked
-     *   vector takes about 4 times its stored size (a 1536-dimension vector:
-     *   32 KB), so the default of 32 holds about 1000 of those. A vector is
-     *   kept from the second time it is compared; when they stop fitting and
+     * - cache_memory_limit: MiB for unpacked vectors, including an allowance
+     *   for the cache entries. PHP's array allocation depends on the number
+     *   of dimensions. The seen filter uses another 128 KiB. A vector is
+     *   kept from the second time it is compared. When they stop fitting and
      *   were hardly used again, keeping them is given up for the rest of the
      *   process - it would cost more than it saves. Worth raising for a
      *   long-running process that searches the same few thousand rows over

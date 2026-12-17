@@ -220,3 +220,47 @@ it('tells with vector-lite:status where COSIM runs in SQLite searches', function
         ->expectsOutputToContain('SQLite calls PHP for COSIM on every row a search compares')
         ->assertSuccessful();
 });
+
+it('uses native COSIM to choose comparable, nonempty clusters without FFI', function () {
+    skipUnlessConnectionLoadsLibrary();
+    disableVectorLiteFfi();
+    $query = pack('f*', 1, 0);
+    $side = pack('f*', 0, 1);
+    $opposite = pack('f*', -1, 0);
+    $short = pack('f*', 1);
+    foreach ([
+        [$query, null, 0],
+        [$query, $short, 1],
+        [$side, $query, 2],
+        [$query, null, 1],
+        [$query, $side, 1],
+        [$opposite, null, 1],
+    ] as [$full, $reduced, $count]) {
+        DB::table('vector_clusters')->insert([
+            'vector' => $full, 'vector_small' => $reduced, 'vector_count' => $count,
+        ]);
+    }
+
+    $clustering = VectorLite::clustering(new Vector);
+    $queries = [];
+    DB::listen(function ($event) use (&$queries) {
+        if (str_contains($event->sql, 'from "vector_clusters"')) {
+            $queries[] = $event->sql;
+        }
+    });
+
+    // Five comparable clusters, one empty. The square root rounds up to
+    // three, with a tie resolved by key, even when using the full fallback.
+    expect($clustering->closestClusterIds($query))->toBe([3, 4, 5]);
+    expect($queries)->toHaveCount(1);
+    expect($queries[0])->toContain('COSIM(');
+    expect($clustering->closestClusterIds($query, 1))->toBe([3]);
+    expect($queries[1])->toContain('limit 1');
+    expect($clustering->closestClusterIds($query, null, 4))->toBe([3, 4, 5, 6]);
+    config()->set('vector-lite.clusters_to_search', 1);
+    expect($clustering->closestClusterIds($query, null, 2))->toBe([3, 4]);
+    expect($queries[3])->toContain('limit 2');
+    expect($clustering->closestClusterIds($query, 1, 2))->toBe([3]);
+    expect($clustering->closestClusterIds($query.'x'))->toBe([]);
+    expect($clustering->closestClusterIds(pack('f*', 1, 2, 3)))->toBe([]);
+});

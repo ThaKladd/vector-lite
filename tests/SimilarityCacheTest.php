@@ -288,3 +288,31 @@ it('drops what it holds when cache_max_similarities is lowered below it', functi
 
     expect(cachedSimilarities())->toBe(0);
 });
+
+it('accounts for the extra array slot of a power-of-two vector in the cache', function () {
+    config()->set('vector-lite.cache_memory_limit', 1);
+    config()->set('vector-lite.cache_max_similarities', 0);
+    VectorLiteConfig::refresh();
+
+    $query = VectorLite::normalizeToBinary($this->createVectorArray(128))[0];
+    $targets = [];
+    foreach (range(1, 500) as $i) {
+        $targets[] = VectorLite::normalizeToBinary($this->createVectorArray(128))[0];
+    }
+
+    // Warm the seen filter and the unpacked query before measuring what
+    // keeping the targets costs. Use the same keys on the second pass.
+    foreach ($targets as $id => $target) {
+        VectorLite::cosineSimilarityBinaryCache($id, $target, 'q', $query);
+    }
+
+    $before = memory_get_usage();
+    $peak = 0;
+    foreach ($targets as $id => $target) {
+        VectorLite::cosineSimilarityBinaryCache($id, $target, 'q', $query);
+        $peak = max($peak, memory_get_usage() - $before);
+    }
+
+    // Allow a little room for the cache's own hash table.
+    expect($peak)->toBeLessThanOrEqual(1024 * 1024 + 64 * 1024);
+});

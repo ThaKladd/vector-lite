@@ -2,6 +2,19 @@
 
 All notable changes to `vector-lite` will be documented in this file.
 
+## v1.1.0 - Faster clustered search and eager loading for re-embedding - 2026-12-17
+
+### Fixed
+
+- Packed float32 search queries longer than unit length now rank matches the same way as array queries. Incomplete floats score as non-matches.
+- The PHP vector cache accounts for the memory PHP allocates when unpacking a vector. Its filter for previously seen vectors now uses 128 KiB.
+
+### Changed
+
+- Loading the cluster index joins each group of centroids once, avoiding repeated copies of the growing matrix.
+- Without FFI, SQLite can use native `COSIM` to select clusters on UTF-8 databases that use the same connection for reads and writes.
+- `vector-lite:reembed` accepts a repeatable `--with=relation` option to eager load relationships before embedding and when checking for changes.
+
 ## v1.0.1 - Publish the cluster versions migration - 2026-12-07
 
 Step 3 of the upgrade to 1.0 works now: `php artisan vendor:publish --tag=vector-lite-migrations` publishes the migration of the `vector_lite_cluster_versions` table. In 1.0.0 it published nothing.

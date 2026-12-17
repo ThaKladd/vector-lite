@@ -90,8 +90,7 @@ class VectorLite
     private const CLUSTERING_VECTOR = 'vl_clustering_vector';
 
     /**
-     * The size of the "seen once" filter of the unpacked-vector cache, in
-     * bytes. A power of two.
+     * Slots in the "seen once" filter, one bit each. A power of two.
      */
     private const SEEN_SLOTS = 1048576;
 
@@ -243,7 +242,7 @@ class VectorLite
 
     private static int $cacheBytes = 0;
 
-    // Which vectors came by once already - see unpackAndRemember().
+    // Which vectors came by once already - see seenBefore().
     private static ?string $seen = null;
 
     private static int $seenCount = 0;
@@ -1108,13 +1107,33 @@ class VectorLite
      */
     public function closestClusterIds(string $clusteringVector, ?int $amount = null, int $atLeast = 1): array
     {
+        if ($clusteringVector === '' || (strlen($clusteringVector) & 3) !== 0) {
+            return [];
+        }
+
+        // Only the automatic limit needs the number of comparable centroids.
+        if ($amount !== null) {
+            $amount = max(1, $amount);
+        } elseif (($configured = VectorLiteConfig::getInstance()->clustersToSearch) !== null) {
+            $amount = max($atLeast, $configured);
+        }
+
+        // Web requests can load the SQLite extension even when FFI is
+        // unavailable. Let SQLite score the centroids too. Only use the
+        // connection whose native function and text encoding we checked.
+        if ($this->sqlite && ! VectorLiteFfi::isAvailable()
+            && $this->connection->getRawReadPdo() === null
+            && SqliteFunctions::computesInC($this->connection)
+            && ! self::storesTextAsUtf16($this->connection)) {
+            return $this->closestClusterIdsInSqlite($clusteringVector, $amount, $atLeast);
+        }
+
         $similarities = $this->index()->similarities($this->connection, $clusteringVector);
         if ($similarities === []) {
             return [];
         }
 
-        $amount ??= max($atLeast, VectorLiteConfig::getInstance()->clustersToSearch ?? (int) ceil(sqrt(count($similarities))));
-        $amount = max(1, $amount);
+        $amount ??= max($atLeast, (int) ceil(sqrt(count($similarities))));
 
         // Only clusters that have rows: while a rebuild runs, its new clusters
         // start empty and the old ones end empty, and a search that spent its
@@ -1133,6 +1152,53 @@ class VectorLite
             foreach ($candidates as $id) {
                 if (isset($filled[(string) $id]) && count($picked) < $amount) {
                     $picked[] = $id;
+                }
+            }
+        }
+
+        return $picked;
+    }
+
+    /**
+     * For SQLite with native COSIM but no FFI. As in ClusterIndex, only
+     * vectors of this length participate and the smallest key wins a tie.
+     * Empty clusters still count towards the default number to search.
+     *
+     * @return list<int|string>
+     */
+    private function closestClusterIdsInSqlite(string $vector, ?int $amount, int $atLeast): array
+    {
+        $grammar = $this->connection->getQueryGrammar();
+        $column = $grammar->wrap($this->clusterVectorColumn);
+        if ($this->smallVector !== '') {
+            $column = 'coalesce('.$grammar->wrap($this->clusterVectorColumn.$this->smallVector).', '.$column.')';
+        }
+
+        $query = $this->connection->table($this->clusterTable)
+            ->whereRaw("length(cast({$column} as blob)) = ?", [strlen($vector)])
+            ->orderByRaw("COSIM({$column}, ?) desc", [$vector])
+            ->orderBy($this->clusterKeyName);
+
+        if ($amount !== null) {
+            /** @var list<int|string> $ids */
+            $ids = $query->where($this->countColumn, '>', 0)
+                ->limit($amount)
+                ->pluck($this->clusterKeyName)
+                ->all();
+
+            return $ids;
+        }
+
+        // Read the counts in score order so choosing the default limit and
+        // skipping empty clusters see the same snapshot during a rebuild.
+        $counts = $query->pluck($this->countColumn, $this->clusterKeyName);
+        $limit = max($atLeast, (int) ceil(sqrt(count($counts))));
+        $picked = [];
+        foreach ($counts as $id => $count) {
+            if ($count > 0) {
+                $picked[] = $id;
+                if (count($picked) === $limit) {
+                    break;
                 }
             }
         }
@@ -3066,7 +3132,7 @@ class VectorLite
      */
     public static function binaryVectorsComparable(?string $vectorA, ?string $vectorB): bool
     {
-        return $vectorA !== null && $vectorB !== null && $vectorA !== '' && strlen($vectorA) === strlen($vectorB);
+        return $vectorA !== null && $vectorB !== null && $vectorA !== '' && strlen($vectorA) === strlen($vectorB) && (strlen($vectorA) & 3) === 0;
     }
 
     /**
@@ -3439,16 +3505,26 @@ class VectorLite
      */
     public static function normalizedBinary(string $binaryVector): string
     {
-        if ($binaryVector === '') {
-            return $binaryVector;
+        if ($binaryVector === '' || (strlen($binaryVector) & 3) !== 0) {
+            // unpack() silently discards trailing bytes, which could turn a
+            // malformed query into a match for a shorter vector.
+            return '';
         }
 
-        $squaredLength = self::cosineSimilarityBinary($binaryVector, $binaryVector);
+        // A similarity is clamped to 1. For the length we need the raw dot
+        // product, otherwise every vector longer than a unit vector passes.
+        if (VectorLiteFfi::isAvailable()) {
+            $squaredLength = VectorLiteFfi::dotProduct($binaryVector, $binaryVector);
+        } else {
+            $vector = self::binaryVectorToArray($binaryVector);
+            $squaredLength = self::dotProductOfLists($vector, $vector, count($vector));
+        }
+
         if (abs($squaredLength - 1.0) < 1.0e-4) {
             return $binaryVector;
         }
 
-        return self::normalizeToBinary(self::binaryVectorToArray($binaryVector))[0];
+        return self::normalizeToBinary($vector ?? self::binaryVectorToArray($binaryVector))[0];
     }
 
     /**
@@ -3787,32 +3863,22 @@ class VectorLite
      */
     private static function unpackAndRemember(int|string $id, string $binaryVector): array
     {
+        $keep = self::$cacheLimit > 0 && self::$cacheVectors && self::seenBefore($id);
+
+        // unpack() starts at index 1. A power-of-two dimension requires an
+        // extra slot, and PHP rounds the allocation up again. Only measure
+        // the array when it would actually enter the cache.
+        $before = $keep ? memory_get_usage() : 0;
         /** @var array<int, float> $vector unpack() gives an array for any string */
         $vector = unpack('f*', $binaryVector);
-
-        if (self::$cacheLimit <= 0 || ! self::$cacheVectors) {
+        if (! $keep) {
             return $vector;
         }
 
-        // Seen before? A byte per slot the id falls in. Two ids in one slot
-        // only means the second is kept a comparison early.
-        if (self::$seen === null || self::$seenCount > self::SEEN_SLOTS >> 2) {
-            self::$seen = str_repeat("\0", self::SEEN_SLOTS);
-            self::$seenCount = 0;
-        }
-
-        $slot = crc32((string) $id) & (self::SEEN_SLOTS - 1);
-        if (self::$seen[$slot] === "\0") {
-            self::$seen[$slot] = "\1";
-            self::$seenCount++;
-
-            return $vector;
-        }
-
-        // What a PHP list costs: 16 bytes a value, in a table that is a power of two long.
-        $slots = 8;
-        for ($count = count($vector); $slots < $count; $slots <<= 1);
-        $bytes = $slots * 16 + 120;
+        // Allow for the cache entry and its key as well. Keep a lower
+        // bound for builds where PHP's memory accounting is disabled.
+        $bytes = max(memory_get_usage() - $before, 16 * (count($vector) + 1));
+        $bytes += 128 + (is_string($id) ? strlen($id) : 0);
 
         if ($bytes > self::$cacheLimit) {
             return $vector;
@@ -3838,6 +3904,31 @@ class VectorLite
         self::$cacheBytes += $bytes;
 
         return $vector;
+    }
+
+    /**
+     * Mark the id and say whether it came by before. Two ids sharing a bit
+     * only means the second vector is kept one comparison early.
+     */
+    private static function seenBefore(int|string $id): bool
+    {
+        if (self::$seen === null || self::$seenCount > self::SEEN_SLOTS >> 2) {
+            self::$seen = str_repeat("\0", self::SEEN_SLOTS >> 3);
+            self::$seenCount = 0;
+        }
+
+        $slot = crc32((string) $id) & (self::SEEN_SLOTS - 1);
+        $offset = $slot >> 3;
+        $mask = 1 << ($slot & 7);
+        $bits = ord(self::$seen[$offset]);
+        if (($bits & $mask) !== 0) {
+            return true;
+        }
+
+        self::$seen[$offset] = chr($bits | $mask);
+        self::$seenCount++;
+
+        return false;
     }
 
     /**

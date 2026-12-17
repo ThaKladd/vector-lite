@@ -30,6 +30,7 @@ class VectorLiteReembedCommand extends Command
     public $signature = 'vector-lite:reembed
         {model : The VectorModel class, e.g. "App\\Models\\Link" or just "Link"}
         {--chunk=100 : Rows per batch - one embedding request per batch}
+        {--with=* : Eager load this relation when building and checking embedding text. May be repeated}
         {--only-stale : Only re-embed rows whose embed_hash does not match the current text and embedding settings}
         {--keep-clusters : Keep the existing clusters and only re-assign the re-embedded rows. For catching up rows that failed to embed earlier - not after switching model, dimensions or prefix}';
 
@@ -62,6 +63,8 @@ class VectorLiteReembedCommand extends Command
         }
 
         $chunkSize = max(1, (int) $this->option('chunk'));
+        /** @var list<string> $relations */
+        $relations = $this->option('with');
         $onlyStale = (bool) $this->option('only-stale');
         $keepClusters = (bool) $this->option('keep-clusters');
         $clustering = VectorLite::clustering($prototype);
@@ -74,8 +77,8 @@ class VectorLiteReembedCommand extends Command
         $bar->start();
 
         try {
-            $modelClass::query()->chunkById($chunkSize, function ($models) use (
-                $modelClass, $service, $config, $onlyStale, $keepClusters, $clustering, $hashColumn, $bar, &$stats
+            $modelClass::query()->with($relations)->chunkById($chunkSize, function ($models) use (
+                $modelClass, $service, $config, $relations, $onlyStale, $keepClusters, $clustering, $hashColumn, $bar, &$stats
             ) {
                 $pending = [];
                 foreach ($models as $model) {
@@ -108,6 +111,7 @@ class VectorLiteReembedCommand extends Command
                     // embedding was made may have another text - that save
                     // embedded it - and one may have been deleted.
                     $current = $modelClass::query()
+                        ->with($relations)
                         ->whereKey(array_map(fn (array $item) => $item['model']->getKey(), $pending))
                         ->get()
                         ->keyBy(fn (VectorModel $model) => (string) $model->getKey());

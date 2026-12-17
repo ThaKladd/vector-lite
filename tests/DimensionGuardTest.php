@@ -2,6 +2,7 @@
 
 use Illuminate\Support\Facades\DB;
 use ThaKladd\VectorLite\Support\ClusterCache;
+use ThaKladd\VectorLite\Support\ClusterIndex;
 use ThaKladd\VectorLite\Support\VectorLiteConfig;
 use ThaKladd\VectorLite\Support\VectorLiteFfi;
 use ThaKladd\VectorLite\Tests\Helpers\VectorTestHelpers;
@@ -219,4 +220,47 @@ it('scores in plain PHP exactly as the sum of the products in their order, for e
         }
     }
     mt_srand();
+});
+
+it('preserves centroid keys and tie order when loading interleaved dimensions', function (bool $ffi) {
+    useVectorLiteFfi($ffi);
+    $short = pack('f*', 1);
+    $long = pack('f*', 1, 0);
+    foreach ([$short, $long, $long.'x', pack('f*', -1), pack('f*', 0, 1), $long] as $packed) {
+        DB::table('vector_clusters')->insert(['vector' => $packed, 'vector_count' => 1]);
+    }
+
+    $db = DB::connection();
+    $index = ClusterIndex::for($db, 'vector_clusters', 'id', 'vector');
+    expect($index->similarities($db, $long))->toBe([2 => 1.0, 6 => 1.0, 5 => 0.0]);
+    expect($index->similarities($db, $short))->toBe([1 => 1.0, 4 => -1.0]);
+    expect($index->nearest($db, $long))->toBe([2, 1.0]);
+    expect($index->nearest($db, $long.'x'))->toBeNull();
+})->with(['with FFI' => true, 'without FFI' => false]);
+
+it('ranks packed queries like their array equivalents on either side of unit length', function () {
+    foreach ([[1, 0], [3, 4], [0, 1]] as $coordinates) {
+        $vector = new Vector;
+        $vector->vector = $coordinates;
+        $vector->saveQuietly();
+    }
+
+    $rows = Vector::query()->orderBy('id')->get();
+    $expected = Vector::query()->searchBestByVector([3, 4], 3)->pluck('similarity', 'id')->all();
+    expect(array_keys($expected))->toBe([2, 3, 1]);
+
+    foreach ([pack('f*', 3, 4), pack('f*', 0.375, 0.5)] as $packed) {
+        expect(Vector::query()->searchBestByVector($packed, 3)->pluck('similarity', 'id')->all())->toBe($expected);
+        expect($rows->searchBestByVector($packed, 3)->modelKeys())->toBe([2, 3, 1]);
+    }
+});
+
+it('does not turn an incomplete packed float into a valid search', function () {
+    $vector = new Vector;
+    $vector->vector = [1, 0];
+    $vector->saveQuietly();
+
+    $malformed = pack('f*', 1, 0)."\x01";
+    expect(VectorLite::binaryVectorsComparable($malformed, $malformed))->toBeFalse();
+    expect(Vector::query()->whereVector($malformed, '>', 0)->count())->toBe(0);
 });

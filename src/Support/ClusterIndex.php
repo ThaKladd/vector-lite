@@ -305,7 +305,7 @@ class ClusterIndex
             ->orderBy($this->keyName)
             ->get([$this->keyName, $connection->raw($vector.' as vl_vector')]);
 
-        $groups = [];
+        $parts = [];
         foreach ($rows as $row) {
             $packed = VectorLite::bytes($row->vl_vector);
             // A vector is whole 4-byte floats; anything else can't be compared.
@@ -314,9 +314,19 @@ class ClusterIndex
             }
 
             $bytes = strlen($packed);
-            $groups[$bytes]['ids'][] = $row->{$this->keyName};
-            $groups[$bytes]['matrix'] = ($groups[$bytes]['matrix'] ?? '').$packed;
-            $groups[$bytes]['vectors'] = null;
+            $parts[$bytes]['ids'][] = $row->{$this->keyName};
+            $parts[$bytes]['vectors'][] = $packed;
+        }
+
+        // Join each matrix once. Rebuilding the string for every centroid
+        // copies a quadratic number of bytes on a fresh index.
+        $groups = [];
+        foreach ($parts as $bytes => $group) {
+            $groups[$bytes] = [
+                'ids' => $group['ids'],
+                'matrix' => implode('', $group['vectors']),
+                'vectors' => null,
+            ];
         }
 
         $this->groups = $groups;
